@@ -1,0 +1,16 @@
+[package]
+name = "grabit"
+version = "0.1.0"
+entry = "src/lib.mt"
+description = "yt-dlp-style media download engine for Spid3r: direct URLs, native HLS/DASH, format selection, output templates, ffmpeg post-processing, grabit CLI"
+license = "MIT"
+spid3r = ">=1.5.6"
+categories = ["media", "download", "video", "audio", "cli"]
+targets = ["windows", "linux", "macos"]
+
+[bin]
+grabit = "src/cli.mt"
+
+[dependencies]
+netstack = { version = "^0.1.0" }
+ffmpeg = { version = "^0.1.0" }

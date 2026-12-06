@@ -1,0 +1,9 @@
+[package]
+name = "netstack"
+version = "0.1.0"
+entry = "src/lib.mt"
+description = "Networking toolkit for Spid3r: HTTP/HTTPS client with cookies, redirects, retries, multipart, upload/download and proxy, REST and GraphQL helpers, auth (Basic/Bearer/API key/JWT HS256), URL utilities and leveled logging"
+license = "MIT"
+spid3r = ">=1.5.6"
+categories = ["network", "http", "api", "web"]
+targets = ["windows", "linux", "macos"]

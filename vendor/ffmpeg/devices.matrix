@@ -1,0 +1,600 @@
+// devices.matrix — Capture devices (screen/webcam/microphone) per OS,
+// device enumeration and the ffplay wrapper.
+
+import "core" as core;
+import "builder" as builder;
+import "progress" as progress;
+
+// ---------------------------------------------------------------------------
+// device enumeration
+// ---------------------------------------------------------------------------
+
+fn split_quoted(name: string) -> string {
+    let t = string(name).trim();
+    if t.starts_with("\"") {
+        t = t.slice(1, len(t));
+    }
+    if t.ends_with("\"") {
+        t = t.slice(0, len(t) - 1);
+    }
+    return t;
+}
+
+fn run_capture_capture(argv: list) -> string {
+    let bin_path = core.resolve_binary("ffmpeg");
+    if len(bin_path) == 0 {
+        return "";
+    }
+    let res = exec_capture(bin_path, argv, null);
+    if res.is_err() {
+        return "";
+    }
+    let cap = res.unwrap();
+    return string(cap["stderr"]) + "\n" + string(cap["stdout"]);
+}
+
+/// DirectShow enumeration (Windows). Parses `ffmpeg -list_devices true -f dshow -i dummy`.
+public fn list_dshow_devices() {
+    let bin_path = core.resolve_binary("ffmpeg");
+    if len(bin_path) == 0 {
+        return err("ffmpeg binary not found");
+    }
+    let argv = list("-hide_banner", "-list_devices", "true", "-f", "dshow", "-i", "dummy");
+    let text = run_capture_capture(argv);
+    if len(text.trim()) == 0 {
+        return err("could not enumerate DirectShow devices");
+    }
+    let video = list();
+    let audio = list();
+    let mode = "none";
+    let lines = text.split("\n");
+    let i = 0;
+    while i < len(lines) {
+        let line = string(lines[i]).trim();
+        let low = line.lower();
+        if low.contains("video devices") {
+            mode = "video";
+        } elif low.contains("audio devices") {
+            mode = "audio";
+        } elif line.starts_with("\"") {
+            let name = split_quoted(line);
+            if len(name) > 0 {
+                if mode == "video" {
+                    video.push(name);
+                } elif mode == "audio" {
+                    audio.push(name);
+                }
+            }
+        }
+        i += 1;
+    }
+    return ok(map("video", video, "audio", audio));
+}
+
+/// AVFoundation enumeration (macOS): screen/camera/mic indexes.
+public fn list_avfoundation_devices() {
+    let bin_path = core.resolve_binary("ffmpeg");
+    if len(bin_path) == 0 {
+        return err("ffmpeg binary not found");
+    }
+    let argv = list("-hide_banner", "-list_devices", "true", "-f", "avfoundation", "-i", "");
+    let text = run_capture_capture(argv);
+    if len(text.trim()) == 0 {
+        return err("could not enumerate AVFoundation devices");
+    }
+    let video = list();
+    let audio = list();
+    let mode = "none";
+    let lines = text.split("\n");
+    let i = 0;
+    while i < len(lines) {
+        let line = string(lines[i]).trim();
+        let low = line.lower();
+        if low.contains("avfoundation video devices") {
+            mode = "video";
+        } elif low.contains("avfoundation audio devices") {
+            mode = "audio";
+        } elif low.starts_with("[") {
+            let dev = line;
+            if mode == "video" {
+                video.push(dev);
+            } elif mode == "audio" {
+                audio.push(dev);
+            }
+        }
+        i += 1;
+    }
+    return ok(map("video", video, "audio", audio));
+}
+
+/// Linux device scan: /dev/video* plus ALSA cards from /proc/asound/cards.
+public fn list_linux_devices() {
+    let video = list();
+    let audio = list();
+    if is_dir("/dev") {
+        let entries_res = list_dir("/dev");
+        if entries_res.is_ok() {
+            let entries = entries_res.unwrap();
+            let i = 0;
+            while i < len(entries) {
+                let name = string(entries[i]);
+                if name.starts_with("video") {
+                    video.push(path_join("/dev", name));
+                }
+                i += 1;
+            }
+        }
+    }
+    if file_exists("/proc/asound/cards") {
+        let text = read_file("/proc/asound/cards");
+        if text.is_ok() {
+            let lines = string(text.unwrap()).split("\n");
+            let i = 0;
+            while i < len(lines) {
+                let line = string(lines[i]).trim();
+                if line.contains("[") and line.index_of("[") > 0 {
+                    // format: " 0 [PCH   ]: HDA-Intel - HDA Intel PCH"
+                    let start = line.index_of("[") + 1;
+                    let end = line.index_of("]");
+                    if end > start {
+                        audio.push("hw:" + line.slice(0, line.index_of("[")).trim() + ",0");
+                    }
+                }
+                i += 1;
+            }
+        }
+    }
+    return ok(map("video", video, "audio", audio));
+}
+
+/// Enumerate capture devices for the current OS.
+/// Returns ok(map("video", [...], "audio", [...])).
+public fn list_devices() {
+    let os_name = core.detect_os();
+    if os_name == "windows" {
+        return list_dshow_devices();
+    }
+    if os_name == "macos" {
+        return list_avfoundation_devices();
+    }
+    return list_linux_devices();
+}
+
+// ---------------------------------------------------------------------------
+// capture input builders (raw argv fragments ending in the input source)
+// ---------------------------------------------------------------------------
+
+/// Screen-capture input tokens. opts: fps (default 30), x, y, width, height
+/// (region), audio_device (windows/mac/linux specific), display (linux, ":0.0").
+public fn screen_input_args(opts: map) {
+    let fps_v = core.opt_float(opts, "fps", 30.0);
+    let os_name = core.detect_os();
+    let args = list();
+    if os_name == "windows" {
+        args.push("-f");
+        args.push("gdigrab");
+        args.push("-framerate");
+        args.push(core.fstr(fps_v, 3));
+        if core.opt_has(opts, "x") {
+            args.push("-offset_x");
+            args.push(string(core.opt_int(opts, "x", 0)));
+            args.push("-offset_y");
+            args.push(string(core.opt_int(opts, "y", 0)));
+        }
+        let w = core.opt_int(opts, "width", 0);
+        let h = core.opt_int(opts, "height", 0);
+        if w > 0 and h > 0 {
+            args.push("-video_size");
+            args.push(string(w) + "x" + string(h));
+        }
+        args.push("-i");
+        args.push("desktop");
+    } elif os_name == "macos" {
+        let screen_idx = string(core.opt_int(opts, "screen", 1));
+        let audio_idx = string(core.opt_int(opts, "audio_index", -1));
+        args.push("-f");
+        args.push("avfoundation");
+        args.push("-framerate");
+        args.push(core.fstr(fps_v, 3));
+        args.push("-capture_cursor");
+        args.push("1");
+        args.push("-capture_mouse_clicks");
+        args.push("1");
+        args.push("-i");
+        if core.opt_int(opts, "audio_index", -1) >= 0 {
+            args.push(screen_idx + ":" + audio_idx);
+        } else {
+            args.push(screen_idx + ":none");
+        }
+    } else {
+        let display = core.opt_str(opts, "display", ":0.0");
+        let w = core.opt_int(opts, "width", 0);
+        let h = core.opt_int(opts, "height", 0);
+        args.push("-f");
+        args.push("x11grab");
+        args.push("-framerate");
+        args.push(core.fstr(fps_v, 3));
+        if w > 0 and h > 0 {
+            args.push("-video_size");
+            args.push(string(w) + "x" + string(h));
+        }
+        args.push("-i");
+        if core.opt_has(opts, "x") {
+            args.push(display + "+" + string(core.opt_int(opts, "x", 0)) + ","
+                + string(core.opt_int(opts, "y", 0)));
+        } else {
+            args.push(display);
+        }
+    }
+    return ok(args);
+}
+
+/// Webcam input tokens. opts: device (name or index), audio_device,
+/// width, height, fps (30).
+public fn webcam_input_args(opts: map) {
+    let fps_v = core.opt_float(opts, "fps", 30.0);
+    let os_name = core.detect_os();
+    let args = list();
+    if os_name == "windows" {
+        let dev = core.opt_str(opts, "device", "");
+        if len(dev) == 0 {
+            return err("opts.device (camera name) is required on Windows; see list_devices()");
+        }
+        args.push("-f");
+        args.push("dshow");
+        args.push("-framerate");
+        args.push(core.fstr(fps_v, 3));
+        let w = core.opt_int(opts, "width", 0);
+        let h = core.opt_int(opts, "height", 0);
+        if w > 0 and h > 0 {
+            args.push("-video_size");
+            args.push(string(w) + "x" + string(h));
+        }
+        args.push("-i");
+        let mic = core.opt_str(opts, "audio_device", "");
+        if len(mic) > 0 {
+            args.push("video=" + dev + ":audio=" + mic);
+        } else {
+            args.push("video=" + dev);
+        }
+    } elif os_name == "macos" {
+        let cam_idx = string(core.opt_int(opts, "device", 0));
+        let mic_idx = string(core.opt_int(opts, "audio_device", 0));
+        args.push("-f");
+        args.push("avfoundation");
+        args.push("-framerate");
+        args.push(core.fstr(fps_v, 3));
+        let w = core.opt_int(opts, "width", 0);
+        let h = core.opt_int(opts, "height", 0);
+        if w > 0 and h > 0 {
+            args.push("-video_size");
+            args.push(string(w) + "x" + string(h));
+        }
+        args.push("-pix_fmt");
+        args.push("uyvy422");
+        args.push("-i");
+        args.push(cam_idx + ":" + mic_idx);
+    } else {
+        let dev = core.opt_str(opts, "device", "/dev/video0");
+        args.push("-f");
+        args.push("v4l2");
+        args.push("-framerate");
+        args.push(core.fstr(fps_v, 3));
+        let w = core.opt_int(opts, "width", 0);
+        let h = core.opt_int(opts, "height", 0);
+        if w > 0 and h > 0 {
+            args.push("-video_size");
+            args.push(string(w) + "x" + string(h));
+        }
+        args.push("-i");
+        args.push(dev);
+    }
+    return ok(args);
+}
+
+/// Microphone/line-in input tokens. opts: device (per-OS name/index).
+public fn audio_input_args(opts: map) {
+    let os_name = core.detect_os();
+    let args = list();
+    if os_name == "windows" {
+        let dev = core.opt_str(opts, "device", "");
+        if len(dev) == 0 {
+            return err("opts.device (microphone name) is required on Windows; see list_devices()");
+        }
+        args.push("-f");
+        args.push("dshow");
+        args.push("-i");
+        args.push("audio=" + dev);
+    } elif os_name == "macos" {
+        let idx = string(core.opt_int(opts, "device", 0));
+        args.push("-f");
+        args.push("avfoundation");
+        args.push("-i");
+        args.push("none:" + idx);
+    } else {
+        let dev = core.opt_str(opts, "device", "default");
+        let backend = core.opt_str(opts, "backend", "pulse");
+        args.push("-f");
+        args.push(backend);
+        args.push("-i");
+        args.push(dev);
+    }
+    return ok(args);
+}
+
+// ---------------------------------------------------------------------------
+// recording tasks
+// ---------------------------------------------------------------------------
+
+fn encode_capture_args(c, out_path: string, opts: map) {
+    let e = core.ext_of(out_path);
+    if core.opt_bool(opts, "gpu", false) {
+        let family = core.opt_str(opts, "gpu_family", "h264");
+        let q = core.opt_int(opts, "crf", 23);
+        c.raw_argv(core_import_gpu_args(family, q));
+    } else {
+        c.video_codec("libx264");
+        c.preset("veryfast");
+        c.crf(core.opt_int(opts, "crf", 23));
+    }
+    c.pix_fmt("yuv420p");
+    c.audio_codec("aac");
+    c.audio_bitrate("128k");
+    if e == "mp4" or e == "mov" {
+        c.movflags("+faststart");
+    }
+    if core.opt_int(opts, "duration", 0) > 0 {
+        c.duration(core.fstr(float(core.opt_int(opts, "duration", 0)), 3));
+    }
+    return true;
+}
+
+fn core_import_gpu_args(family: string, quality: int) -> list {
+    // tiny local copy to avoid a dependency cycle with presets
+    let os_name = core.detect_os();
+    let hevc = family == "h265" or family == "hevc";
+    if os_name == "windows" {
+        if hevc {
+            return list("-c:v", "hevc_nvenc", "-preset", "p5", "-rc", "vbr", "-cq", string(quality));
+        }
+        return list("-c:v", "h264_nvenc", "-preset", "p5", "-rc", "vbr", "-cq", string(quality));
+    }
+    if os_name == "macos" {
+        if hevc {
+            return list("-c:v", "hevc_videotoolbox", "-b:v", "6000000", "-realtime", "1");
+        }
+        return list("-c:v", "h264_videotoolbox", "-b:v", "6000000", "-realtime", "1");
+    }
+    if hevc {
+        return list("-c:v", "hevc_vaapi", "-qp", string(quality));
+    }
+    return list("-c:v", "h264_vaapi", "-qp", string(quality));
+}
+
+/// Record the screen to a video file. opts: fps (30), x/y/width/height
+/// (region), duration (seconds, 0 = until stopped), gpu (bool), device/
+/// audio_device for the mic (windows: names, mac/linux: indexes).
+public fn record_screen(out_path: string, opts: map) {
+    let c = builder.cmd();
+    let screen_res = screen_input_args(opts);
+    if screen_res.is_err() {
+        return screen_res;
+    }
+    c.raw_argv(screen_res.unwrap());
+    encode_capture_args(c, out_path, opts);
+    c.output(out_path);
+    let argv = c.build();
+    let res = progress.run_tracked(argv, float(core.opt_int(opts, "duration", 0)));
+    if res.is_err() {
+        return res;
+    }
+    let cap = res.unwrap();
+    return ok(map(
+        "output", out_path,
+        "ok", bool(cap["ok"]),
+        "code", int(cap["code"]),
+        "stderr", string(cap["stderr"]),
+        "command", string(cap["command"]),
+        "duration_ms", int(cap["duration_ms"])
+    ));
+}
+
+/// Record the webcam (with mic when audio_device/device given per OS).
+public fn record_webcam(out_path: string, opts: map) {
+    let c = builder.cmd();
+    let cam_res = webcam_input_args(opts);
+    if cam_res.is_err() {
+        return cam_res;
+    }
+    c.raw_argv(cam_res.unwrap());
+    encode_capture_args(c, out_path, opts);
+    c.output(out_path);
+    let argv = c.build();
+    let res = progress.run_tracked(argv, float(core.opt_int(opts, "duration", 0)));
+    if res.is_err() {
+        return res;
+    }
+    let cap = res.unwrap();
+    return ok(map(
+        "output", out_path,
+        "ok", bool(cap["ok"]),
+        "code", int(cap["code"]),
+        "stderr", string(cap["stderr"]),
+        "command", string(cap["command"]),
+        "duration_ms", int(cap["duration_ms"])
+    ));
+}
+
+/// Record audio (microphone/line-in) to an audio file.
+public fn record_audio(out_path: string, opts: map) {
+    let c = builder.cmd();
+    let mic_res = audio_input_args(opts);
+    if mic_res.is_err() {
+        return mic_res;
+    }
+    c.raw_argv(mic_res.unwrap());
+    let e = core.ext_of(out_path);
+    if e == "wav" {
+        c.audio_codec("pcm_s16le");
+    } elif e == "mp3" {
+        c.audio_codec("libmp3lame");
+        c.audio_bitrate("192k");
+    } elif e == "flac" {
+        c.audio_codec("flac");
+    } else {
+        c.audio_codec("aac");
+        c.audio_bitrate("192k");
+    }
+    if core.opt_int(opts, "duration", 0) > 0 {
+        c.duration(core.fstr(float(core.opt_int(opts, "duration", 0)), 3));
+    }
+    c.output(out_path);
+    let argv = c.build();
+    let res = progress.run_tracked(argv, float(core.opt_int(opts, "duration", 0)));
+    if res.is_err() {
+        return res;
+    }
+    let cap = res.unwrap();
+    return ok(map(
+        "output", out_path,
+        "ok", bool(cap["ok"]),
+        "code", int(cap["code"]),
+        "stderr", string(cap["stderr"]),
+        "command", string(cap["command"]),
+        "duration_ms", int(cap["duration_ms"])
+    ));
+}
+
+/// Record the screen with a webcam picture-in-picture (and mic audio when
+/// configured). opts: same as record_screen + webcam device opts +
+/// pip_width (default 360), pip_pos (default "bottomright").
+public fn record_screen_and_cam(out_path: string, opts: map) {
+    let c = builder.cmd();
+    let screen_res = screen_input_args(opts);
+    if screen_res.is_err() {
+        return screen_res;
+    }
+    let cam_res = webcam_input_args(opts);
+    if cam_res.is_err() {
+        return cam_res;
+    }
+    c.raw_argv(screen_res.unwrap());
+    c.raw_argv(cam_res.unwrap());
+    let pip_w = core.opt_int(opts, "pip_width", 360);
+    let pos = core.opt_str(opts, "pip_pos", "bottomright");
+    let margin = core.opt_int(opts, "margin", 24);
+    let graph = "[1:v]scale=" + string(pip_w) + ":-2[wm];[0:v][wm]overlay="
+        + import_pos(pos, margin) + "[v]";
+    c.filter_complex(graph);
+    c.map("[v]");
+    // optional third input: microphone
+    let mic = core.opt_str(opts, "mic", "");
+    if len(mic) > 0 {
+        let mic_opts = map("device", mic);
+        let mic_res = audio_input_args(mic_opts);
+        if mic_res.is_err() {
+            return mic_res;
+        }
+        c.raw_argv(mic_res.unwrap());
+        c.map("2:a?");
+    }
+    encode_capture_args(c, out_path, opts);
+    c.output(out_path);
+    let argv = c.build();
+    let res = progress.run_tracked(argv, float(core.opt_int(opts, "duration", 0)));
+    if res.is_err() {
+        return res;
+    }
+    let cap = res.unwrap();
+    return ok(map(
+        "output", out_path,
+        "ok", bool(cap["ok"]),
+        "code", int(cap["code"]),
+        "stderr", string(cap["stderr"]),
+        "command", string(cap["command"]),
+        "duration_ms", int(cap["duration_ms"])
+    ));
+}
+
+fn import_pos(pos: string, margin: int) -> string {
+    let m = string(margin);
+    let p = string(pos).trim().lower();
+    if p == "topleft" {
+        return m + ":" + m;
+    }
+    if p == "topright" {
+        return "main_w-overlay_w-" + m + ":" + m;
+    }
+    if p == "bottomleft" {
+        return m + ":main_h-overlay_h-" + m;
+    }
+    if p == "center" {
+        return "(main_w-overlay_w)/2:(main_h-overlay_h)/2";
+    }
+    return "main_w-overlay_w-" + m + ":main_h-overlay_h-" + m;
+}
+
+// ---------------------------------------------------------------------------
+// playback (ffplay)
+// ---------------------------------------------------------------------------
+
+/// Open a media file in ffplay. This call BLOCKS until the player window is
+/// closed (spawn_process waits for the child). opts: fullscreen (bool),
+/// volume (0-100), loop (n), autoexit (bool, default true), noborder (bool),
+/// x/y/width/height (window geometry), no_audio, no_video.
+public fn play(path: string, opts: map) {
+    if not file_exists(path) {
+        return err("file not found: " + path);
+    }
+    let bin_path = core.resolve_binary("ffplay");
+    if len(bin_path) == 0 {
+        return err("ffplay binary not found (set FFPLAY_PATH or install FFmpeg with ffplay)");
+    }
+    let argv = list();
+    if core.opt_bool(opts, "autoexit", true) {
+        argv.push("-autoexit");
+    }
+    if core.opt_bool(opts, "fullscreen", false) {
+        argv.push("-fs");
+    }
+    if core.opt_bool(opts, "noborder", false) {
+        argv.push("-noborder");
+    }
+    if core.opt_bool(opts, "no_audio", false) {
+        argv.push("-an");
+    }
+    if core.opt_bool(opts, "no_video", false) {
+        argv.push("-vn");
+    }
+    if core.opt_has(opts, "volume") {
+        argv.push("-volume");
+        argv.push(string(core.opt_int(opts, "volume", 100)));
+    }
+    if core.opt_has(opts, "loop") {
+        argv.push("-loop");
+        argv.push(string(core.opt_int(opts, "loop", 0)));
+    }
+    if core.opt_has(opts, "x") {
+        argv.push("-x");
+        argv.push(string(core.opt_int(opts, "x", 0)));
+        argv.push("-y");
+        argv.push(string(core.opt_int(opts, "y", 0)));
+    }
+    if core.opt_has(opts, "width") {
+        argv.push("-window_size");
+        argv.push(string(core.opt_int(opts, "width", 0)) + "x" + string(core.opt_int(opts, "height", 0)));
+    }
+    argv.push(path);
+    let t0 = now_ms();
+    let res = spawn_process(bin_path, argv, map());
+    if res.is_err() {
+        return err("failed to launch ffplay: " + string(res.unwrap_err()));
+    }
+    let code = int(res.unwrap());
+    return ok(map(
+        "ok", code == 0,
+        "code", code,
+        "command", core.display_command(bin_path, argv),
+        "duration_ms", now_ms() - t0
+    ));
+}

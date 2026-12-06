@@ -1,0 +1,260 @@
+// subs.matrix — Subtitle handling: list, extract, convert, burn in.
+
+import "core" as core;
+import "builder" as builder;
+import "probe" as probe;
+import "tasks" as tasks;
+
+/// List subtitle streams with their indexes and languages.
+/// Returns ok(list of map("index", abs_stream_idx, "codec", name, "lang", lang)).
+public fn list_subtitles(in_path: string) {
+    let res = probe.subtitle_streams(in_path);
+    if res.is_err() {
+        return res;
+    }
+    let streams = res.unwrap();
+    let out = list();
+    let i = 0;
+    while i < len(streams) {
+        let s = streams[i];
+        let idx = core.to_i(s["index"]);
+        let lang = "";
+        if s.has("tags") {
+            let tags = s["tags"];
+            if tags.has("language") {
+                lang = string(tags["language"]);
+            }
+        }
+        out.push(map(
+            "index", idx,
+            "codec", string(s["codec_name"]),
+            "lang", lang
+        ));
+        i += 1;
+    }
+    return ok(out);
+}
+
+/// Extract one subtitle stream (by absolute stream index from
+/// list_subtitles) to a file (.srt/.ass/.vtt — codec follows extension).
+public fn extract_subtitle(in_path: string, out_path: string, stream_index: int, opts: map) {
+    if not file_exists(in_path) {
+        return err("input file not found: " + in_path);
+    }
+    let e = core.ext_of(out_path);
+    let codec = "srt";
+    if e == "vtt" {
+        codec = "webvtt";
+    }
+    if e == "ass" or e == "ssa" {
+        codec = "ass";
+    }
+    if e == "ttml" {
+        codec = "ttml";
+    }
+    let forced = core.opt_str(opts, "codec", "");
+    if len(forced) > 0 {
+        codec = forced;
+    }
+    let c = builder.cmd();
+    c.input(in_path);
+    c.map("0:s:" + string(stream_index));
+    c.raw_argv(list("-c:s", codec));
+    c.output(out_path);
+    let argv = c.build();
+    let res = core.run(argv, map("overwrite", true, "progress", false));
+    if res.is_err() {
+        return res;
+    }
+    let cap = res.unwrap();
+    if not bool(cap["ok"]) {
+        return err("subtitle extraction failed: " + string(cap["stderr"]).trim());
+    }
+    return ok(map(
+        "output", out_path,
+        "command", string(cap["command"]),
+        "duration_ms", int(cap["duration_ms"])
+    ));
+}
+
+/// Extract the first subtitle stream.
+public fn extract_first_subtitle(in_path: string, out_path: string, opts: map) {
+    let subs = list_subtitles(in_path);
+    if subs.is_err() {
+        return subs;
+    }
+    let streams = subs.unwrap();
+    if len(streams) == 0 {
+        return err("no subtitle streams found in: " + in_path);
+    }
+    let idx = int(streams[0]["index"]);
+    return extract_subtitle(in_path, out_path, idx, opts);
+}
+
+/// Extract all subtitle streams into out_dir as name.<lang>.<codec>.
+public fn extract_all_subtitles(in_path: string, out_dir: string, opts: map) {
+    let subs = list_subtitles(in_path);
+    if subs.is_err() {
+        return subs;
+    }
+    let streams = subs.unwrap();
+    if len(streams) == 0 {
+        return err("no subtitle streams found in: " + in_path);
+    }
+    if not is_dir(out_dir) {
+        let created = dir_create(out_dir);
+        if created.is_err() {
+            return err("cannot create output directory: " + out_dir);
+        }
+    }
+    let base = basename(in_path);
+    let dot = len(base) - 1;
+    while dot >= 0 {
+        if base.slice(dot, dot + 1) == "." {
+            break;
+        }
+        dot -= 1;
+    }
+    if dot > 0 {
+        base = base.slice(0, dot);
+    }
+    let results = list();
+    let i = 0;
+    while i < len(streams) {
+        let s = streams[i];
+        let lang = string(s["lang"]);
+        if len(lang) == 0 {
+            lang = "und";
+        }
+        let out_file = path_join(out_dir, base + "." + lang + "." + string(s["codec"]));
+        let r = extract_subtitle(in_path, out_file, int(s["index"]), opts);
+        if r.is_ok() {
+            results.push(r.unwrap());
+        }
+        i += 1;
+    }
+    return ok(map("count", len(results), "files", results));
+}
+
+/// Convert between subtitle formats by re-muxing (srt -> vtt/ass, ...).
+public fn convert_subtitle(in_path: string, out_path: string, opts: map) {
+    let o = opts;
+    o.set("codec", core.opt_str(opts, "codec", ""));
+    // treat the input as its own source: extract "stream 0" of a raw sub file
+    if not file_exists(in_path) {
+        return err("input file not found: " + in_path);
+    }
+    let e = core.ext_of(out_path);
+    let codec = "srt";
+    if e == "vtt" {
+        codec = "webvtt";
+    }
+    if e == "ass" or e == "ssa" {
+        codec = "ass";
+    }
+    if len(string(o["codec"])) > 0 {
+        codec = string(o["codec"]);
+    }
+    let c = builder.cmd();
+    c.input(in_path);
+    c.map("0:0");
+    c.raw_argv(list("-c:s", codec));
+    c.output(out_path);
+    let argv = c.build();
+    let res = core.run(argv, map("overwrite", true, "progress", false));
+    if res.is_err() {
+        return res;
+    }
+    let cap = res.unwrap();
+    if not bool(cap["ok"]) {
+        return err("subtitle conversion failed: " + string(cap["stderr"]).trim());
+    }
+    return ok(map(
+        "output", out_path,
+        "command", string(cap["command"]),
+        "duration_ms", int(cap["duration_ms"])
+    ));
+}
+
+/// Burn subtitles into the video (re-encodes). opts: style (force_style
+/// string like "FontSize=24,PrimaryColour=&HFFFFFF&"), extra vf.
+public fn burn_subtitles(in_path: string, sub_path: string, out_path: string, opts: map) {
+    if not file_exists(in_path) {
+        return err("input file not found: " + in_path);
+    }
+    if not file_exists(sub_path) {
+        return err("subtitle file not found: " + sub_path);
+    }
+    let style = core.opt_str(opts, "style", "");
+    let vf = "subtitles=" + core.escape_filter_path(sub_path);
+    if len(style) > 0 {
+        vf = vf + ":force_style='" + style + "'";
+    }
+    let o = opts;
+    o.set("vf", vf);
+    return tasks.convert(in_path, out_path, o);
+}
+
+/// Shift subtitle timing by `offset` seconds (positive delays subs).
+public fn shift_subtitles(in_path: string, sub_path: string, out_path: string, offset: float, opts: map) {
+    if not file_exists(in_path) {
+        return err("input file not found: " + in_path);
+    }
+    let c = builder.cmd();
+    c.input(in_path);
+    c.input_ts_offset(offset);
+    c.input(sub_path);
+    c.map("0:v:0?");
+    c.map("1:s:0");
+    c.video_copy();
+    c.raw_argv(list("-c:s", core.opt_str(opts, "codec", "srt")));
+    c.output(out_path);
+    let argv = c.build();
+    let res = core.run(argv, map("overwrite", true, "progress", false));
+    if res.is_err() {
+        return res;
+    }
+    let cap = res.unwrap();
+    if not bool(cap["ok"]) {
+        return err("subtitle shift failed: " + string(cap["stderr"]).trim());
+    }
+    return ok(map(
+        "output", out_path,
+        "offset_sec", offset,
+        "command", string(cap["command"]),
+        "duration_ms", int(cap["duration_ms"])
+    ));
+}
+
+/// Attach a subtitle track to a video without re-encoding (soft subs).
+public fn add_subtitles(in_path: string, sub_path: string, out_path: string, opts: map) {
+    if not file_exists(in_path) {
+        return err("input file not found: " + in_path);
+    }
+    if not file_exists(sub_path) {
+        return err("subtitle file not found: " + sub_path);
+    }
+    let lang = core.opt_str(opts, "lang", "eng");
+    let c = builder.cmd();
+    c.input(in_path);
+    c.input(sub_path);
+    c.video_copy();
+    c.audio_copy();
+    c.raw_argv(list("-c:s", "srt"));
+    c.metadata("s:s:0", "language=" + lang);
+    c.output(out_path);
+    let argv = c.build();
+    let res = core.run(argv, map("overwrite", true, "progress", false));
+    if res.is_err() {
+        return res;
+    }
+    let cap = res.unwrap();
+    if not bool(cap["ok"]) {
+        return err("subtitle attach failed: " + string(cap["stderr"]).trim());
+    }
+    return ok(map(
+        "output", out_path,
+        "command", string(cap["command"]),
+        "duration_ms", int(cap["duration_ms"])
+    ));
+}

@@ -1,0 +1,1954 @@
+// tasks.matrix — High-level, one-call media operations.
+//
+// Every function returns ok(map)/err(string). Successful maps carry at
+// least: output, ok, code, stderr, command, duration_ms, progress.
+//
+// Most functions take an `opts` map; every key is optional. Common keys:
+//   preset       named preset (presets.preset_names())
+//   crf          quality (x264/x265 CRF scale)
+//   gpu          use a hardware encoder (bool), gpu_family "h264"/"h265"
+//   video_codec / audio_codec / audio_bitrate  explicit codec override
+//   width / height / resolution / scale_mode (fit|fill|force)
+//   fps, pix_fmt, vf, af, extra (raw argv list), overwrite (bool)
+
+import "core" as core;
+import "builder" as builder;
+import "probe" as probe;
+import "presets" as presets;
+import "filters" as filters;
+import "progress" as progress;
+
+// ---------------------------------------------------------------------------
+// small helpers
+// ---------------------------------------------------------------------------
+
+fn has_real(opts: map, key: string) -> bool {
+    if not opts.has(key) {
+        return false;
+    }
+    return opts[key] != null;
+}
+
+fn b_opt(opts: map, key: string, fallback: bool) -> bool {
+    if has_real(opts, key) {
+        return bool(opts[key]);
+    }
+    return fallback;
+}
+
+fn s_opt(opts: map, key: string, fallback: string) -> string {
+    if has_real(opts, key) {
+        let s = string(opts[key]).trim();
+        if len(s) > 0 {
+            return s;
+        }
+    }
+    return fallback;
+}
+
+fn i_opt(opts: map, key: string, fallback: int) -> int {
+    if has_real(opts, key) {
+        try {
+            return int(opts[key]);
+        } catch (_e) {
+            return fallback;
+        }
+    }
+    return fallback;
+}
+
+fn f_opt(opts: map, key: string, fallback: float) -> float {
+    if has_real(opts, key) {
+        try {
+            return float(opts[key]);
+        } catch (_e) {
+            return fallback;
+        }
+    }
+    return fallback;
+}
+
+fn l_opt(opts: map, key: string) -> list {
+    let out = list();
+    if has_real(opts, key) {
+        let xs = opts[key];
+        let i = 0;
+        while i < len(xs) {
+            out.push(string(xs[i]));
+            i += 1;
+        }
+    }
+    return out;
+}
+
+fn looks_like_url(p: string) -> bool {
+    return string(p).contains("://");
+}
+
+fn check_input(p: string) {
+    if looks_like_url(p) {
+        return ok(true);
+    }
+    if not file_exists(p) {
+        return err("input file not found: " + p);
+    }
+    return ok(true);
+}
+
+fn ext_of(p: string) -> string {
+    return path_ext(p).lower();
+}
+
+fn is_audio_ext(e: string) -> bool {
+    return e == "mp3" or e == "wav" or e == "flac" or e == "m4a" or e == "aac"
+        or e == "ogg" or e == "opus" or e == "m4r" or e == "wma" or e == "aiff";
+}
+
+fn finish(cap: map, out_path: string) {
+    let out = map(
+        "output", out_path,
+        "ok", bool(cap["ok"]),
+        "code", int(cap["code"]),
+        "stderr", string(cap["stderr"]),
+        "command", string(cap["command"]),
+        "duration_ms", int(cap["duration_ms"])
+    );
+    if cap.has("progress") {
+        out.set("progress", cap["progress"]);
+    }
+    return ok(out);
+}
+
+fn tracked_run(argv: list, src: string, speed_factor: float, out_path: string) {
+    let dur = progress.duration_for_tracking(src);
+    if speed_factor > 0.0 and dur > 0.0 {
+        dur = dur / speed_factor;
+    }
+    let res = progress.run_tracked(argv, dur);
+    if res.is_err() {
+        return res;
+    }
+    return finish(res.unwrap(), out_path);
+}
+
+// Resolve video+audio codec argv from opts for a given output path.
+fn codec_argv(opts: map, out_path: string) {
+    let preset_name = s_opt(opts, "preset", "");
+    if len(preset_name) > 0 {
+        return presets.preset_args(preset_name);
+    }
+    let out = list();
+    let e = ext_of(out_path);
+    if b_opt(opts, "gpu", false) {
+        let family = s_opt(opts, "gpu_family", "h264");
+        let q = i_opt(opts, "crf", 23);
+        out.append(presets.gpu_args(family, q));
+        if not is_audio_ext(e) {
+            out.append(presets.aac(192));
+        }
+        return ok(out);
+    }
+    out.append(auto_video_args(e));
+    out.append(auto_audio_args(e));
+    return ok(out);
+}
+
+fn auto_video_args(e: string) -> list {
+    if e == "webm" {
+        return presets.vp9(32);
+    }
+    if e == "ogv" {
+        return list("-c:v", "libtheora", "-q:v", "7");
+    }
+    if e == "avi" {
+        return list("-c:v", "mpeg4", "-q:v", "5");
+    }
+    if e == "flv" {
+        return list("-c:v", "flv", "-q:v", "5");
+    }
+    if e == "png" {
+        return list("-c:v", "png");
+    }
+    if e == "jpg" or e == "jpeg" {
+        return list("-c:v", "mjpeg", "-q:v", "2");
+    }
+    if e == "webp" {
+        return list("-c:v", "libwebp", "-q:v", "80");
+    }
+    if e == "apng" {
+        return list("-c:v", "apng");
+    }
+    // mp4, mov, mkv, m4v, ts, m2ts, and everything else
+    return presets.h264(23, "medium");
+}
+
+fn auto_audio_args(e: string) -> list {
+    if e == "mp3" {
+        return presets.mp3(192);
+    }
+    if e == "m4a" or e == "m4r" or e == "aac" or e == "ipod" {
+        return presets.aac(192);
+    }
+    if e == "wav" or e == "aiff" {
+        return presets.wav();
+    }
+    if e == "flac" {
+        return presets.flac();
+    }
+    if e == "opus" {
+        return presets.opus(128);
+    }
+    if e == "ogg" or e == "webm" {
+        return presets.opus(128);
+    }
+    return presets.aac(192);
+}
+
+// Apply the common output-encoding options shared by most tasks.
+fn apply_encoding(c, opts: map, out_path: string) {
+    let codec_res = codec_argv(opts, out_path);
+    if codec_res.is_err() {
+        return codec_res;
+    }
+    c.raw_argv(codec_res.unwrap());
+    let crf_v = i_opt(opts, "crf", -1);
+    if crf_v >= 0 {
+        c.crf(crf_v);
+    }
+    let vc = s_opt(opts, "video_codec", "");
+    if len(vc) > 0 {
+        c.video_codec(vc);
+    }
+    let ac = s_opt(opts, "audio_codec", "");
+    if len(ac) > 0 {
+        c.audio_codec(ac);
+    }
+    let ab = s_opt(opts, "audio_bitrate", "");
+    if len(ab) > 0 {
+        c.audio_bitrate(ab);
+    }
+    let e = ext_of(out_path);
+    let faststart = b_opt(opts, "faststart", e == "mp4" or e == "mov" or e == "m4a");
+    if faststart {
+        c.movflags("+faststart");
+    }
+    if b_opt(opts, "strip_metadata", false) {
+        c.map_metadata("-1");
+    }
+    let extra = l_opt(opts, "extra");
+    if len(extra) > 0 {
+        c.raw_argv(extra);
+    }
+    return ok(true);
+}
+
+// Assemble the video filter graph parts: scale + fps + user vf extras.
+fn video_filter_graph(opts: map) -> string {
+    let parts = list();
+    let w = i_opt(opts, "width", 0);
+    let h = i_opt(opts, "height", 0);
+    let res = s_opt(opts, "resolution", "");
+    let mode = s_opt(opts, "scale_mode", "fit");
+    if w > 0 and h > 0 {
+        parts.push(filters.scale(w, h, mode));
+    } elif len(res) > 0 {
+        let dims = res.lower().split("x");
+        if len(dims) == 2 {
+            parts.push(filters.scale(core.to_i(dims[0]), core.to_i(dims[1]), mode));
+        }
+    }
+    let user_vf = s_opt(opts, "vf", "");
+    if len(user_vf) > 0 {
+        parts.push(user_vf);
+    }
+    if len(parts) == 0 {
+        return "";
+    }
+    return filters.join(parts);
+}
+
+fn apply_output_opts(c, opts: map) {
+    let fps_v = f_opt(opts, "fps", 0.0);
+    if fps_v > 0.0 {
+        c.fps(fps_v);
+    }
+    let pix = s_opt(opts, "pix_fmt", "");
+    if len(pix) > 0 {
+        c.pix_fmt(pix);
+    }
+    let user_af = s_opt(opts, "af", "");
+    if len(user_af) > 0 {
+        c.af(user_af);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// conversion & remuxing
+// ---------------------------------------------------------------------------
+
+/// Universal converter. Codec choices default smartly from the output
+/// extension (mp4->h264/aac, webm->vp9/opus, mp3->libmp3lame, ...).
+public fn convert(in_path: string, out_path: string, opts: map) {
+    let ex = check_input(in_path);
+    if ex.is_err() {
+        return ex;
+    }
+    let c = builder.cmd();
+    let hwaccel = s_opt(opts, "hwaccel", "");
+    if len(hwaccel) > 0 and hwaccel != "none" {
+        c.input_hwaccel(hwaccel);
+    }
+    let start = s_opt(opts, "start", "");
+    if len(start) > 0 {
+        c.ss(start);
+    }
+    let stop = s_opt(opts, "stop", "");
+    if len(stop) > 0 {
+        c.to(stop);
+    }
+    c.input(in_path);
+    let e = ext_of(out_path);
+    if is_audio_ext(e) {
+        c.no_video();
+    }
+    let enc = apply_encoding(c, opts, out_path);
+    if enc.is_err() {
+        return enc;
+    }
+    let vf = video_filter_graph(opts);
+    if len(vf) > 0 {
+        c.vf(vf);
+    }
+    apply_output_opts(c, opts);
+    c.output(out_path);
+    return tracked_run(c.build(), in_path, 1.0, out_path);
+}
+
+/// Stream-copy conversion (remux): no re-encode, fast, quality identical.
+public fn convert_copy(in_path: string, out_path: string, opts: map) {
+    let ex = check_input(in_path);
+    if ex.is_err() {
+        return ex;
+    }
+    let c = builder.cmd();
+    c.input(in_path);
+    c.copy();
+    c.avoid_negative_ts("make_zero");
+    let extra = l_opt(opts, "extra");
+    if len(extra) > 0 {
+        c.raw_argv(extra);
+    }
+    c.output(out_path);
+    return tracked_run(c.build(), in_path, 1.0, out_path);
+}
+
+/// Remux into a new container, ignoring minor index errors (repair pass).
+public fn repair(in_path: string, out_path: string, opts: map) {
+    let o = opts;
+    let extra = l_opt(o, "extra");
+    extra.push("-err_detect");
+    extra.push("ignore_err");
+    o.set("extra", extra);
+    return convert_copy(in_path, out_path, o);
+}
+
+// ---------------------------------------------------------------------------
+// trimming & cutting
+// ---------------------------------------------------------------------------
+
+/// Trim/cut a time range. opts.mode: "copy" (default, keyframe-snapped,
+/// instant) or "encode" (frame-exact, slower). start/end accept "90",
+/// "1:30" or "00:01:30". Leave end "" to cut to the end of the file.
+public fn trim(in_path: string, out_path: string, start: string, end: string, opts: map) {
+    let ex = check_input(in_path);
+    if ex.is_err() {
+        return ex;
+    }
+    let s_res = core.parse_time(start);
+    if s_res.is_err() {
+        return s_res;
+    }
+    let s = float(s_res.unwrap());
+    let dur = -1.0;
+    if len(string(end).trim()) > 0 {
+        let e_res = core.parse_time(end);
+        if e_res.is_err() {
+            return e_res;
+        }
+        let e = float(e_res.unwrap());
+        dur = e - s;
+        if dur <= 0.0 {
+            return err("end time must be after start time");
+        }
+    }
+    let c = builder.cmd();
+    let mode = s_opt(opts, "mode", "copy");
+    if mode == "copy" {
+        // note: avoid avoid_negative_ts here — combined with input-side -ss
+        // and stream copy it defeats -t duration limiting on modern ffmpeg.
+        c.ss(string(s));
+        c.input(in_path);
+        c.copy();
+        if dur > 0.0 {
+            c.duration(core.fstr(dur, 3));
+        }
+        c.output(out_path);
+        let extra = l_opt(opts, "extra");
+        if len(extra) > 0 {
+            c.raw_argv(extra);
+        }
+        return tracked_run(c.build(), in_path, 1.0, out_path);
+    }
+    // frame-exact re-encode
+    c.ss(string(s));
+    c.input(in_path);
+    if dur > 0.0 {
+        c.duration(core.fstr(dur, 3));
+    }
+    let e2 = ext_of(out_path);
+    if is_audio_ext(e2) {
+        c.no_video();
+    }
+    let enc = apply_encoding(c, opts, out_path);
+    if enc.is_err() {
+        return enc;
+    }
+    c.output(out_path);
+    return tracked_run(c.build(), in_path, 1.0, out_path);
+}
+
+/// Extract an N-second audio clip (ringtone-maker style).
+public fn extract_segment(in_path: string, out_path: string, start: string, seconds: float, opts: map) {
+    let o = opts;
+    o.set("start", string(start));
+    o.set("duration", core.fstr(seconds, 3));
+    return convert(in_path, out_path, o);
+}
+
+// ---------------------------------------------------------------------------
+// geometry: resize / crop / rotate / flip
+// ---------------------------------------------------------------------------
+
+/// Resize. opts.scale_mode: fit (default) / fill (cover + crop) / force.
+public fn resize(in_path: string, out_path: string, w: int, h: int, opts: map) {
+    let o = opts;
+    o.set("width", w);
+    o.set("height", h);
+    return convert(in_path, out_path, o);
+}
+
+/// Crop to WxH at offset (x, y).
+public fn crop(in_path: string, out_path: string, w: int, h: int, x: int, y: int, opts: map) {
+    let o = opts;
+    o.set("vf", filters.crop(w, h, x, y));
+    return convert(in_path, out_path, o);
+}
+
+/// Detect the best crop to remove black bars / static borders.
+/// Returns ok(map("w","h","x","y")).
+public fn detect_crop(in_path: string, opts: map) {
+    let ex = check_input(in_path);
+    if ex.is_err() {
+        return ex;
+    }
+    let frames = i_opt(opts, "frames", 300);
+    let limit = i_opt(opts, "limit", 24);
+    let c = builder.cmd();
+    c.input(in_path);
+    c.vf("cropdetect=limit=" + string(limit) + ":round=2:reset=0");
+    c.vframes(frames);
+    c.no_audio();
+    c.format("null");
+    let argv = c.build();
+    argv.push(core.null_output());
+    let res = core.run(argv, map("overwrite", true, "progress", false));
+    if res.is_err() {
+        return res;
+    }
+    let cap = res.unwrap();
+    if not bool(cap["ok"]) {
+        return err("cropdetect failed: " + string(cap["stderr"]).trim());
+    }
+    let text = string(cap["stderr"]) + "\n" + string(cap["stdout"]);
+    let lines = text.split("\n");
+    let last = "";
+    let i = 0;
+    while i < len(lines) {
+        let line = string(lines[i]);
+        if line.contains("crop=") {
+            let idx = line.index_of("crop=");
+            let seg = line.slice(idx, len(line));
+            let sp = seg.index_of(" ");
+            if sp > 0 {
+                seg = seg.slice(0, sp);
+            }
+            last = seg.replace("crop=", "").trim();
+        }
+        i += 1;
+    }
+    if len(last) == 0 {
+        return err("cropdetect produced no crop suggestion");
+    }
+    let vals = last.split(":");
+    if len(vals) < 4 {
+        return err("unexpected cropdetect output: " + last);
+    }
+    return ok(map("w", core.to_i(vals[0]), "h", core.to_i(vals[1]),
+        "x", core.to_i(vals[2]), "y", core.to_i(vals[3])));
+}
+
+/// Auto-crop black bars/borders, then re-encode.
+public fn auto_crop(in_path: string, out_path: string, opts: map) {
+    let d = detect_crop(in_path, opts);
+    if d.is_err() {
+        return d;
+    }
+    let dims = d.unwrap();
+    return crop(in_path, out_path, int(dims["w"]), int(dims["h"]),
+        int(dims["x"]), int(dims["y"]), opts);
+}
+
+/// Rotate by degrees (90/180/270 are lossless quarter turns).
+public fn rotate(in_path: string, out_path: string, deg: int, opts: map) {
+    let o = opts;
+    o.set("vf", filters.rotate(deg));
+    return convert(in_path, out_path, o);
+}
+
+public fn flip_h(in_path: string, out_path: string, opts: map) {
+    let o = opts;
+    o.set("vf", filters.flip_h());
+    return convert(in_path, out_path, o);
+}
+
+public fn flip_v(in_path: string, out_path: string, opts: map) {
+    let o = opts;
+    o.set("vf", filters.flip_v());
+    return convert(in_path, out_path, o);
+}
+
+/// Mirror horizontally (alias of flip_h).
+public fn mirror(in_path: string, out_path: string, opts: map) {
+    return flip_h(in_path, out_path, opts);
+}
+
+// ---------------------------------------------------------------------------
+// speed / reverse / loop
+// ---------------------------------------------------------------------------
+
+/// Change playback speed (0.25..4 typical). Audio stays pitch-corrected
+/// via an atempo chain.
+public fn speed(in_path: string, out_path: string, factor: float, opts: map) {
+    let ex = check_input(in_path);
+    if ex.is_err() {
+        return ex;
+    }
+    if factor <= 0.0 {
+        return err("speed factor must be > 0");
+    }
+    let c = builder.cmd();
+    c.input(in_path);
+    let e = ext_of(out_path);
+    if is_audio_ext(e) {
+        c.no_video();
+        c.af(filters.atempo_chain(factor));
+    } else {
+        c.vf(filters.speed_video(factor));
+        if b_opt(opts, "keep_audio", true) {
+            c.af(filters.atempo_chain(factor));
+        } else {
+            c.no_audio();
+        }
+    }
+    let enc = apply_encoding(c, opts, out_path);
+    if enc.is_err() {
+        return enc;
+    }
+    c.output(out_path);
+    return tracked_run(c.build(), in_path, factor, out_path);
+}
+
+/// Slow motion. opts.mode: "dup" (frame duplication, fast) or
+/// "interp" (motion interpolation, slow but smooth).
+public fn slow_motion(in_path: string, out_path: string, factor: float, opts: map) {
+    if factor <= 1.0 {
+        return err("slow_motion factor should be > 1 (e.g. 2.0 = half speed)");
+    }
+    let src_fps_v = 0.0;
+    let fps_res = probe.fps(in_path);
+    if fps_res.is_ok() {
+        src_fps_v = float(fps_res.unwrap());
+    }
+    let mode = s_opt(opts, "mode", "dup");
+    let vf = "";
+    if mode == "interp" {
+        let target = f_opt(opts, "fps", 60.0);
+        vf = "setpts=" + core.fstr(factor, 4) + "*PTS,minterpolate=fps="
+            + core.fstr(target, 3) + ":mi_mode=mci:mc_mode=aobmc:vsbmc=1";
+    } else {
+        let keep = f_opt(opts, "fps", src_fps_v);
+        if keep <= 0.0 {
+            keep = 30.0;
+        }
+        vf = "setpts=" + core.fstr(factor, 4) + "*PTS,fps=" + core.fstr(keep, 3);
+    }
+    let o = opts;
+    o.set("vf", vf);
+    o.set("af", filters.atempo_chain(1.0 / factor));
+    return convert(in_path, out_path, o);
+}
+
+/// Play the video backwards (buffers in memory; large for long files).
+public fn reverse(in_path: string, out_path: string, opts: map) {
+    let o = opts;
+    if b_opt(opts, "keep_audio", true) {
+        o.set("vf", "reverse");
+        o.set("af", "areverse");
+    } else {
+        o.set("vf", "reverse");
+        o.set("no_audio", true);
+    }
+    return convert(in_path, out_path, o);
+}
+
+/// Forward-then-reverse loop (no audio).
+public fn boomerang(in_path: string, out_path: string, opts: map) {
+    let ex = check_input(in_path);
+    if ex.is_err() {
+        return ex;
+    }
+    let c = builder.cmd();
+    c.input(in_path);
+    let graph = "[0:v]split[a][b];[b]reverse[r];[a][r]concat=n=2:v=1:a=0[v]";
+    c.filter_complex(graph);
+    c.map("[v]");
+    let enc = apply_encoding(c, opts, out_path);
+    if enc.is_err() {
+        return enc;
+    }
+    c.no_audio();
+    c.output(out_path);
+    return tracked_run(c.build(), in_path, 1.0, out_path);
+}
+
+/// Loop a video N times (times < 0 = infinite) with stream copy.
+public fn loop_video(in_path: string, out_path: string, times: int, opts: map) {
+    let ex = check_input(in_path);
+    if ex.is_err() {
+        return ex;
+    }
+    let c = builder.cmd();
+    c.input_stream_loop(times);
+    c.input(in_path);
+    c.copy();
+    c.output(out_path);
+    let extra = l_opt(opts, "extra");
+    if len(extra) > 0 {
+        c.raw_argv(extra);
+    }
+    let dur = progress.duration_for_tracking(in_path);
+    let est = -1.0;
+    if times > 0 and dur > 0.0 {
+        est = dur * float(times + 1);
+    }
+    let res = progress.run_tracked(c.build(), est);
+    if res.is_err() {
+        return res;
+    }
+    return finish(res.unwrap(), out_path);
+}
+
+// ---------------------------------------------------------------------------
+// fades
+// ---------------------------------------------------------------------------
+
+/// Fade video in/out (and audio when present). opts: fade_in (sec, default 1),
+/// fade_out (sec, default 1), fade_out_start (sec; default: duration - fade_out).
+public fn fade(in_path: string, out_path: string, opts: map) {
+    let ex = check_input(in_path);
+    if ex.is_err() {
+        return ex;
+    }
+    let fin = f_opt(opts, "fade_in", 1.0);
+    let fout = f_opt(opts, "fade_out", 1.0);
+    let info_res = probe.media_info(in_path);
+    let total = 0.0;
+    if info_res.is_ok() {
+        total = float(info_res.unwrap()["duration"]);
+    }
+    let start_out = f_opt(opts, "fade_out_start", total - fout);
+    if start_out < 0.0 {
+        start_out = 0.0;
+    }
+    let vf_parts = list();
+    if fin > 0.0 {
+        vf_parts.push(filters.fade_in(fin));
+    }
+    if fout > 0.0 {
+        vf_parts.push(filters.fade_out(fout, start_out));
+    }
+    let af_parts = list();
+    if fin > 0.0 {
+        af_parts.push(filters.afade_in(fin));
+    }
+    if fout > 0.0 {
+        af_parts.push(filters.afade_out(fout, start_out));
+    }
+    let o = opts;
+    o.set("vf", filters.join(vf_parts));
+    o.set("af", filters.join(af_parts));
+    let has_a = true;
+    let ha = probe.has_audio(in_path);
+    if ha.is_ok() {
+        has_a = bool(ha.unwrap());
+    }
+    if not has_a {
+        o.set("af", "");
+    }
+    return convert(in_path, out_path, o);
+}
+
+// ---------------------------------------------------------------------------
+// visual effects
+// ---------------------------------------------------------------------------
+
+/// Blur (gaussian sigma).
+public fn blur(in_path: string, out_path: string, sigma: float, opts: map) {
+    let o = opts;
+    o.set("vf", filters.blur(sigma));
+    return convert(in_path, out_path, o);
+}
+
+/// Sharpen (amount ~0.5-2).
+public fn sharpen(in_path: string, out_path: string, amount: float, opts: map) {
+    let o = opts;
+    o.set("vf", filters.sharpen(amount));
+    return convert(in_path, out_path, o);
+}
+
+/// Denoise (level 0-10).
+public fn denoise(in_path: string, out_path: string, level: float, opts: map) {
+    let o = opts;
+    o.set("vf", filters.denoise(level));
+    return convert(in_path, out_path, o);
+}
+
+public fn deinterlace(in_path: string, out_path: string, mode: string, opts: map) {
+    let o = opts;
+    o.set("vf", filters.deinterlace(mode));
+    return convert(in_path, out_path, o);
+}
+
+public fn grayscale(in_path: string, out_path: string, opts: map) {
+    let o = opts;
+    o.set("vf", filters.grayscale());
+    return convert(in_path, out_path, o);
+}
+
+public fn sepia(in_path: string, out_path: string, opts: map) {
+    let o = opts;
+    o.set("vf", filters.sepia());
+    return convert(in_path, out_path, o);
+}
+
+public fn vignette(in_path: string, out_path: string, opts: map) {
+    let o = opts;
+    o.set("vf", filters.vignette());
+    return convert(in_path, out_path, o);
+}
+
+public fn pixelate(in_path: string, out_path: string, block: int, opts: map) {
+    let o = opts;
+    o.set("vf", filters.pixelate(block));
+    return convert(in_path, out_path, o);
+}
+
+/// Color adjust: opts brightness (-1..1), contrast, saturation (0..3), gamma.
+public fn adjust(in_path: string, out_path: string, opts: map) {
+    let o = opts;
+    o.set("vf", filters.eq(
+        f_opt(opts, "brightness", 0.0),
+        f_opt(opts, "contrast", 1.0),
+        f_opt(opts, "saturation", 1.0),
+        f_opt(opts, "gamma", 1.0)
+    ));
+    return convert(in_path, out_path, o);
+}
+
+public fn hue_shift(in_path: string, out_path: string, deg: float, opts: map) {
+    let o = opts;
+    o.set("vf", filters.hue(deg));
+    return convert(in_path, out_path, o);
+}
+
+/// HDR (PQ/HLG) to SDR tone mapping.
+public fn hdr_to_sdr(in_path: string, out_path: string, opts: map) {
+    let o = opts;
+    o.set("vf", filters.hdr_to_sdr());
+    return convert(in_path, out_path, o);
+}
+
+/// Two-pass video stabilization (vidstab). Writes a .trf analysis file
+/// next to the output during pass 1 (removed afterwards).
+public fn stabilize(in_path: string, out_path: string, opts: map) {
+    let ex = check_input(in_path);
+    if ex.is_err() {
+        return ex;
+    }
+    let shakiness = i_opt(opts, "shakiness", 6);
+    let accuracy = i_opt(opts, "accuracy", 9);
+    let smoothing = i_opt(opts, "smoothing", 30);
+    let trf = out_path + ".trf";
+    // pass 1: detect
+    let c1 = builder.cmd();
+    c1.input(in_path);
+    c1.vf("vidstabdetect=shakiness=" + string(shakiness) + ":accuracy=" + string(accuracy)
+        + ":result=" + core.escape_filter_path(trf));
+    c1.no_audio();
+    c1.format("null");
+    let argv1 = c1.build();
+    argv1.push(core.null_output());
+    let r1 = core.run(argv1, map("overwrite", true, "progress", true));
+    if r1.is_err() {
+        return r1;
+    }
+    let cap1 = r1.unwrap();
+    if not bool(cap1["ok"]) {
+        return err("stabilize pass 1 failed: " + string(cap1["stderr"]).trim());
+    }
+    // pass 2: transform + encode
+    let c2 = builder.cmd();
+    c2.input(in_path);
+    c2.vf("vidstabtransform=input=" + core.escape_filter_path(trf)
+        + ":smoothing=" + string(smoothing) + ",unsharp=5:5:0.8");
+    let enc = apply_encoding(c2, opts, out_path);
+    if enc.is_err() {
+        try {
+            file_delete(trf);
+        } catch (_e) {}
+        return enc;
+    }
+    c2.output(out_path);
+    let res = tracked_run(c2.build(), in_path, 1.0, out_path);
+    try {
+        file_delete(trf);
+    } catch (_e) {}
+    return res;
+}
+
+// ---------------------------------------------------------------------------
+// compositing: overlay / watermark / PiP / text / stacks
+// ---------------------------------------------------------------------------
+
+/// Overlay `overlay` (image or video) on top of `main`.
+/// opts: mode "pip" (default, scaled to opts.width px) or "full"
+/// (stretched to main size), pos (see filters.overlay_pos), margin (px),
+/// width (pip width), opacity (0..1).
+public fn overlay_video(main_path: string, overlay_path: string, out_path: string, pos: string, opts: map) {
+    let ex1 = check_input(main_path);
+    if ex1.is_err() {
+        return ex1;
+    }
+    let ex2 = check_input(overlay_path);
+    if ex2.is_err() {
+        return ex2;
+    }
+    let mode = s_opt(opts, "mode", "pip");
+    let width = i_opt(opts, "width", 480);
+    let margin = i_opt(opts, "margin", 20);
+    let opacity = f_opt(opts, "opacity", 1.0);
+    let ov_chain = list();
+    if opacity < 1.0 {
+        ov_chain.push("format=rgba");
+        ov_chain.push("colorchannelmixer=aa=" + core.fstr(opacity, 2));
+    }
+    let graph = "";
+    if mode == "full" {
+        ov_chain.push("scale2ref[wov][base]");
+        graph = "[1:v]" + filters.join(ov_chain) + ";[base][wov]overlay=0:0[v]";
+    } else {
+        ov_chain.push("scale=" + string(width) + ":-2");
+        graph = "[1:v]" + filters.join(ov_chain) + "[wm];[0:v][wm]overlay="
+            + filters.overlay_pos(pos, margin) + "[v]";
+    }
+    let c = builder.cmd();
+    c.input(main_path);
+    c.input(overlay_path);
+    c.filter_complex(graph);
+    c.map("[v]");
+    if b_opt(opts, "keep_main_audio", true) {
+        c.map("0:a?");
+    }
+    let enc = apply_encoding(c, opts, out_path);
+    if enc.is_err() {
+        return enc;
+    }
+    c.output(out_path);
+    return tracked_run(c.build(), main_path, 1.0, out_path);
+}
+
+/// Watermark an image onto a video (convenience wrapper of overlay_video).
+public fn watermark_image(main_path: string, image_path: string, out_path: string, pos: string, opts: map) {
+    let o = opts;
+    if not o.has("mode") {
+        o.set("mode", "pip");
+    }
+    return overlay_video(main_path, image_path, out_path, pos, o);
+}
+
+/// Draw text on the video. opts: fontsize, fontcolor, x, y, fontfile, box,
+/// boxcolor, borderw, shadowx, shadowy (see filters.drawtext).
+public fn draw_text(in_path: string, out_path: string, text: string, opts: map) {
+    let o = opts;
+    o.set("vf", filters.drawtext(text, o));
+    return convert(in_path, out_path, o);
+}
+
+/// Place two videos side by side (equal height).
+public fn side_by_side(a_path: string, b_path: string, out_path: string, opts: map) {
+    let ex1 = check_input(a_path);
+    if ex1.is_err() {
+        return ex1;
+    }
+    let ex2 = check_input(b_path);
+    if ex2.is_err() {
+        return ex2;
+    }
+    let height = i_opt(opts, "height", 720);
+    let graph = "[0:v]scale=-2:" + string(height) + "[a];[1:v]scale=-2:" + string(height)
+        + "[b];[a][b]hstack=inputs=2[v]";
+    let c = builder.cmd();
+    c.input(a_path);
+    c.input(b_path);
+    c.filter_complex(graph);
+    c.map("[v]");
+    c.map("0:a?");
+    let enc = apply_encoding(c, opts, out_path);
+    if enc.is_err() {
+        return enc;
+    }
+    c.output(out_path);
+    return tracked_run(c.build(), a_path, 1.0, out_path);
+}
+
+/// Stack two videos vertically (equal width).
+public fn stack_vertical(a_path: string, b_path: string, out_path: string, opts: map) {
+    let ex1 = check_input(a_path);
+    if ex1.is_err() {
+        return ex1;
+    }
+    let ex2 = check_input(b_path);
+    if ex2.is_err() {
+        return ex2;
+    }
+    let width = i_opt(opts, "width", 1280);
+    let graph = "[0:v]scale=" + string(width) + ":-2[a];[1:v]scale=" + string(width)
+        + ":-2[b];[a][b]vstack=inputs=2[v]";
+    let c = builder.cmd();
+    c.input(a_path);
+    c.input(b_path);
+    c.filter_complex(graph);
+    c.map("[v]");
+    c.map("0:a?");
+    let enc = apply_encoding(c, opts, out_path);
+    if enc.is_err() {
+        return enc;
+    }
+    c.output(out_path);
+    return tracked_run(c.build(), a_path, 1.0, out_path);
+}
+
+/// Fill WxH with the video; letterbox areas show a blurred copy of the
+/// video (the popular "vertical video fix").
+public fn blurred_background_fill(in_path: string, out_path: string, w: int, h: int, opts: map) {
+    let ex = check_input(in_path);
+    if ex.is_err() {
+        return ex;
+    }
+    let graph = "[0:v]scale=" + string(w) + ":" + string(h)
+        + ":force_original_aspect_ratio=increase,crop=" + string(w) + ":" + string(h)
+        + ",boxblur=20:5[bg];[0:v]scale=" + string(w) + ":" + string(h)
+        + ":force_original_aspect_ratio=decrease[fg];[bg][fg]overlay=(W-w)/2:(H-h)/2[v]";
+    let c = builder.cmd();
+    c.input(in_path);
+    c.filter_complex(graph);
+    c.map("[v]");
+    c.map("0:a?");
+    let enc = apply_encoding(c, opts, out_path);
+    if enc.is_err() {
+        return enc;
+    }
+    c.output(out_path);
+    return tracked_run(c.build(), in_path, 1.0, out_path);
+}
+
+// ---------------------------------------------------------------------------
+// audio tasks
+// ---------------------------------------------------------------------------
+
+/// Extract audio to mp3/m4a/flac/wav/opus (codec follows the extension).
+public fn extract_audio(in_path: string, out_path: string, opts: map) {
+    let o = opts;
+    o.set("video_only", false);
+    let e = ext_of(out_path);
+    if not is_audio_ext(e) {
+        return err("output extension should be an audio format (mp3/m4a/flac/wav/ogg/opus): " + out_path);
+    }
+    return convert(in_path, out_path, o);
+}
+
+/// Remove the audio track (stream copy for everything else).
+public fn strip_audio(in_path: string, out_path: string, opts: map) {
+    let ex = check_input(in_path);
+    if ex.is_err() {
+        return ex;
+    }
+    let c = builder.cmd();
+    c.input(in_path);
+    c.copy();
+    c.no_audio();
+    c.output(out_path);
+    let extra = l_opt(opts, "extra");
+    if len(extra) > 0 {
+        c.raw_argv(extra);
+    }
+    return tracked_run(c.build(), in_path, 1.0, out_path);
+}
+
+/// Replace (or add) the audio track of a video. opts: audio_codec,
+/// audio_bitrate, shortest (default true).
+public fn replace_audio(video_path: string, audio_path: string, out_path: string, opts: map) {
+    let ex1 = check_input(video_path);
+    if ex1.is_err() {
+        return ex1;
+    }
+    let ex2 = check_input(audio_path);
+    if ex2.is_err() {
+        return ex2;
+    }
+    let c = builder.cmd();
+    c.input(video_path);
+    c.input(audio_path);
+    c.map("0:v:0");
+    c.map("1:a:0");
+    c.video_copy();
+    c.audio_codec(s_opt(opts, "audio_codec", "aac"));
+    c.audio_bitrate(s_opt(opts, "audio_bitrate", "192k"));
+    if b_opt(opts, "shortest", true) {
+        c.shortest();
+    }
+    c.movflags("+faststart");
+    c.output(out_path);
+    let extra = l_opt(opts, "extra");
+    if len(extra) > 0 {
+        c.raw_argv(extra);
+    }
+    return tracked_run(c.build(), video_path, 1.0, out_path);
+}
+
+/// Mix two audio tracks (amix). opts: vol_a, vol_b (0..2 linear), duration
+/// "longest"|"shortest"|"first".
+public fn mix_audio(a_path: string, b_path: string, out_path: string, opts: map) {
+    let ex1 = check_input(a_path);
+    if ex1.is_err() {
+        return ex1;
+    }
+    let ex2 = check_input(b_path);
+    if ex2.is_err() {
+        return ex2;
+    }
+    let va = f_opt(opts, "vol_a", 1.0);
+    let vb = f_opt(opts, "vol_b", 1.0);
+    let dm = s_opt(opts, "duration", "longest");
+    let graph = filters.amix_graph(va, vb, dm) + "[mix]";
+    let c = builder.cmd();
+    c.input(a_path);
+    c.input(b_path);
+    c.filter_complex(graph);
+    c.map("0:v:0?");
+    c.map("[mix]");
+    c.audio_codec(s_opt(opts, "audio_codec", "aac"));
+    c.audio_bitrate(s_opt(opts, "audio_bitrate", "192k"));
+    c.output(out_path);
+    return tracked_run(c.build(), a_path, 1.0, out_path);
+}
+
+/// Adjust volume by dB (-30..30). Video stream-copied; audio re-encoded.
+public fn volume(in_path: string, out_path: string, db: float, opts: map) {
+    let e = ext_of(out_path);
+    let o = opts;
+    o.set("af", filters.volume_filter(db));
+    if is_audio_ext(e) {
+        o.set("video_only", false);
+        return convert(in_path, out_path, o);
+    }
+    return copy_with_audio_filter(in_path, out_path, o);
+}
+
+fn copy_with_audio_filter(in_path: string, out_path: string, opts: map) {
+    let ex = check_input(in_path);
+    if ex.is_err() {
+        return ex;
+    }
+    let c = builder.cmd();
+    c.input(in_path);
+    c.video_copy();
+    c.af(s_opt(opts, "af", ""));
+    c.audio_codec(s_opt(opts, "audio_codec", auto_audio_codec_name(ext_of(out_path))));
+    c.audio_bitrate(s_opt(opts, "audio_bitrate", "192k"));
+    if b_opt(opts, "faststart", ext_of(out_path) == "mp4") {
+        c.movflags("+faststart");
+    }
+    let extra = l_opt(opts, "extra");
+    if len(extra) > 0 {
+        c.raw_argv(extra);
+    }
+    c.output(out_path);
+    return tracked_run(c.build(), in_path, 1.0, out_path);
+}
+
+fn auto_audio_codec_name(e: string) -> string {
+    let args = auto_audio_args(e);
+    let i = 0;
+    while i < len(args) - 1 {
+        if string(args[i]) == "-c:a" {
+            return string(args[i + 1]);
+        }
+        i += 1;
+    }
+    return "aac";
+}
+
+/// EBU R128 loudness normalization (single-pass loudnorm).
+public fn normalize_audio(in_path: string, out_path: string, opts: map) {
+    let i_target = f_opt(opts, "i", -16.0);
+    let tp = f_opt(opts, "tp", -1.5);
+    let lra = f_opt(opts, "lra", 11.0);
+    let o = opts;
+    o.set("af", "loudnorm=I=" + core.fstr(i_target, 1) + ":TP=" + core.fstr(tp, 1)
+        + ":LRA=" + core.fstr(lra, 1));
+    let e = ext_of(out_path);
+    if is_audio_ext(e) {
+        return convert(in_path, out_path, o);
+    }
+    return copy_with_audio_filter(in_path, out_path, o);
+}
+
+/// Pitch shift in semitones (-12..12), duration preserved.
+public fn pitch_shift(in_path: string, out_path: string, semitones: float, opts: map) {
+    let sr = 44100;
+    let sr_res = probe.sample_rate(in_path);
+    if sr_res.is_ok() {
+        let v = int(sr_res.unwrap());
+        if v > 0 {
+            sr = v;
+        }
+    }
+    let o = opts;
+    o.set("af", filters.pitch_shift(sr, semitones));
+    let e = ext_of(out_path);
+    if is_audio_ext(e) {
+        return convert(in_path, out_path, o);
+    }
+    return copy_with_audio_filter(in_path, out_path, o);
+}
+
+/// Bass boost in dB (-20..20).
+public fn bass_boost(in_path: string, out_path: string, gain: float, opts: map) {
+    let o = opts;
+    o.set("af", filters.bass(gain));
+    let e = ext_of(out_path);
+    if is_audio_ext(e) {
+        return convert(in_path, out_path, o);
+    }
+    return copy_with_audio_filter(in_path, out_path, o);
+}
+
+/// Generic audio EQ: opts bass, treble, highpass (Hz), lowpass (Hz).
+public fn eq_audio(in_path: string, out_path: string, opts: map) {
+    let parts = list();
+    if has_real(opts, "bass") {
+        parts.push(filters.bass(f_opt(opts, "bass", 0.0)));
+    }
+    if has_real(opts, "treble") {
+        parts.push(filters.treble(f_opt(opts, "treble", 0.0)));
+    }
+    if has_real(opts, "highpass") {
+        parts.push(filters.highpass(i_opt(opts, "highpass", 80)));
+    }
+    if has_real(opts, "lowpass") {
+        parts.push(filters.lowpass(i_opt(opts, "lowpass", 12000)));
+    }
+    if len(parts) == 0 {
+        return err("eq_audio needs at least one of: bass, treble, highpass, lowpass");
+    }
+    let o = opts;
+    o.set("af", filters.join(parts));
+    let e = ext_of(out_path);
+    if is_audio_ext(e) {
+        return convert(in_path, out_path, o);
+    }
+    return copy_with_audio_filter(in_path, out_path, o);
+}
+
+public fn stereo_to_mono(in_path: string, out_path: string, opts: map) {
+    let o = opts;
+    o.set("af", filters.stereo_to_mono());
+    let e = ext_of(out_path);
+    if is_audio_ext(e) {
+        return convert(in_path, out_path, o);
+    }
+    return copy_with_audio_filter(in_path, out_path, o);
+}
+
+public fn mono_to_stereo(in_path: string, out_path: string, opts: map) {
+    let o = opts;
+    o.set("af", filters.mono_to_stereo());
+    let e = ext_of(out_path);
+    if is_audio_ext(e) {
+        return convert(in_path, out_path, o);
+    }
+    return copy_with_audio_filter(in_path, out_path, o);
+}
+
+/// Change the audio sample rate (-ar).
+public fn resample_audio(in_path: string, out_path: string, hz: int, opts: map) {
+    let o = opts;
+    o.set("audio_only", true);
+    let e = ext_of(out_path);
+    if not is_audio_ext(e) {
+        return err("resample_audio outputs audio files; use convert() for video");
+    }
+    let c = builder.cmd();
+    c.input(in_path);
+    c.no_video();
+    c.sample_rate(hz);
+    let enc = apply_encoding(c, o, out_path);
+    if enc.is_err() {
+        return enc;
+    }
+    c.output(out_path);
+    return tracked_run(c.build(), in_path, 1.0, out_path);
+}
+
+/// Strip leading silence. opts: threshold_db (default -50).
+public fn remove_silence(in_path: string, out_path: string, opts: map) {
+    let o = opts;
+    o.set("af", filters.silence_remove(f_opt(opts, "threshold_db", -50.0)));
+    let e = ext_of(out_path);
+    if is_audio_ext(e) {
+        return convert(in_path, out_path, o);
+    }
+    return copy_with_audio_filter(in_path, out_path, o);
+}
+
+/// Podcast/voice mastering: loudnorm + highpass + mono + MP3.
+public fn podcastify(in_path: string, out_path: string, opts: map) {
+    let o = opts;
+    let kbps = i_opt(opts, "kbps", 96);
+    let parts = list("highpass=f=80", filters.loudnorm(), filters.stereo_to_mono());
+    o.set("af", filters.join(parts));
+    o.set("audio_codec", "libmp3lame");
+    o.set("audio_bitrate", string(kbps) + "k");
+    return convert(in_path, out_path, o);
+}
+
+/// Make an iPhone ringtone (.m4r) from a segment.
+public fn ringtone(in_path: string, out_path: string, start: string, seconds: float, opts: map) {
+    let o = opts;
+    o.set("start", string(start));
+    o.set("duration", core.fstr(seconds, 3));
+    o.set("audio_codec", "aac");
+    o.set("audio_bitrate", "192k");
+    return convert(in_path, out_path, o);
+}
+
+// ---------------------------------------------------------------------------
+// GIF family
+// ---------------------------------------------------------------------------
+
+/// High-quality GIF (single-pass palettegen/paletteuse with split).
+/// opts: fps (default 15), width (default 480), start, duration,
+/// dither (bayer|floyd_steinberg|sierra2|none), stats_mode (full|diff|single).
+public fn gif(in_path: string, out_path: string, opts: map) {
+    let ex = check_input(in_path);
+    if ex.is_err() {
+        return ex;
+    }
+    let fps_v = f_opt(opts, "fps", 15.0);
+    let width = i_opt(opts, "width", 480);
+    let dither = s_opt(opts, "dither", "bayer");
+    let stats_mode = s_opt(opts, "stats_mode", "diff");
+    let graph = "[0:v]fps=" + core.fstr(fps_v, 3) + ",scale=" + string(width)
+        + ":-2:flags=lanczos,split[s0][s1];[s0]palettegen=stats_mode=" + stats_mode
+        + "[p];[s1][p]paletteuse=dither=" + dither + "[out]";
+    let c = builder.cmd();
+    let start = s_opt(opts, "start", "");
+    if len(start) > 0 {
+        c.ss(start);
+    }
+    let dur = s_opt(opts, "duration", "");
+    if len(dur) > 0 {
+        c.duration(dur);
+    }
+    c.input(in_path);
+    c.filter_complex(graph);
+    c.map("[out]");
+    c.format("gif");
+    c.raw_argv(list("-loop", "0"));
+    c.output(out_path);
+    return tracked_run(c.build(), in_path, 1.0, out_path);
+}
+
+/// GIF from an image sequence pattern (e.g. "frames/frame_%04d.png").
+public fn gif_from_images(pattern: string, out_path: string, fps_v: float, opts: map) {
+    if not file_exists(dirname(pattern)) {
+        return err("image directory not found: " + dirname(pattern));
+    }
+    let width = i_opt(opts, "width", 480);
+    let dither = s_opt(opts, "dither", "bayer");
+    let graph = "[0:v]scale=" + string(width) + ":-2:flags=lanczos,split[s0][s1];"
+        + "[s0]palettegen[p];[s1][p]paletteuse=dither=" + dither + "[out]";
+    let c = builder.cmd();
+    c.input_fps(fps_v);
+    c.input(pattern);
+    c.filter_complex(graph);
+    c.map("[out]");
+    c.format("gif");
+    c.raw_argv(list("-loop", "0"));
+    c.output(out_path);
+    let argv = c.build();
+    let res = progress.run_tracked(argv, 0.0);
+    if res.is_err() {
+        return res;
+    }
+    return finish(res.unwrap(), out_path);
+}
+
+/// Convert a GIF (or APNG/WebP) into a normal video.
+public fn gif_to_video(in_path: string, out_path: string, opts: map) {
+    let o = opts;
+    o.set("fps", f_opt(opts, "fps", 20.0));
+    return convert(in_path, out_path, o);
+}
+
+// ---------------------------------------------------------------------------
+// images & frames
+// ---------------------------------------------------------------------------
+
+/// Grab a single frame at `at` ("5", "1:23", "00:01:23"). Output .png/.jpg.
+public fn thumbnail(in_path: string, out_path: string, at: string, opts: map) {
+    let ex = check_input(in_path);
+    if ex.is_err() {
+        return ex;
+    }
+    let e = ext_of(out_path);
+    let c = builder.cmd();
+    c.ss(at);
+    c.input(in_path);
+    if e == "jpg" or e == "jpeg" {
+        c.video_codec("mjpeg");
+        c.raw_argv(list("-q:v", s_opt(opts, "q", "2")));
+    } else {
+        c.video_codec("png");
+    }
+    c.vframes(1);
+    let w = i_opt(opts, "width", 0);
+    if w > 0 {
+        c.vf(filters.scale_width(w));
+    }
+    c.output(out_path);
+    let argv = c.build();
+    let res = core.run(argv, map("overwrite", true, "progress", false));
+    if res.is_err() {
+        return res;
+    }
+    return finish(res.unwrap(), out_path);
+}
+
+/// Extract frames on a fixed interval (or `count` evenly spaced frames).
+/// opts: interval (sec, default 5) OR count, width, ext (png|jpg), prefix.
+public fn thumbnails(in_path: string, out_dir: string, opts: map) {
+    let ex = check_input(in_path);
+    if ex.is_err() {
+        return ex;
+    }
+    if not is_dir(out_dir) {
+        let created = dir_create(out_dir);
+        if created.is_err() {
+            return err("cannot create output directory: " + out_dir);
+        }
+    }
+    let prefix = s_opt(opts, "prefix", basename(in_path).replace(" ", "_"));
+    let dot = index_of_ext(prefix);
+    if dot > 0 {
+        prefix = prefix.slice(0, dot);
+    }
+    let ext = s_opt(opts, "ext", "jpg");
+    let interval = f_opt(opts, "interval", 0.0);
+    let count = i_opt(opts, "count", 0);
+    if interval <= 0.0 and count <= 0 {
+        interval = 5.0;
+    }
+    if interval <= 0.0 {
+        let dur = progress.duration_for_tracking(in_path);
+        if dur <= 0.0 {
+            return err("cannot determine duration; pass opts.interval instead of count");
+        }
+        interval = dur / float(count);
+    }
+    let pattern = path_join(out_dir, prefix + "_%05d." + ext);
+    let c = builder.cmd();
+    c.input(in_path);
+    c.vf("fps=1/" + core.fstr(interval, 4));
+    let w = i_opt(opts, "width", 0);
+    if w > 0 {
+        let existing = s_opt(opts, "vf", "");
+        if len(existing) > 0 {
+            c.vf(existing + "," + filters.scale_width(w));
+        } else {
+            c.vf(filters.scale_width(w));
+        }
+    }
+    if ext == "jpg" or ext == "jpeg" {
+        c.video_codec("mjpeg");
+        c.raw_argv(list("-q:v", "2"));
+    } else {
+        c.video_codec("png");
+    }
+    c.output(pattern);
+    let argv = c.build();
+    let res = core.run(argv, map("overwrite", true, "progress", true));
+    if res.is_err() {
+        return res;
+    }
+    return finish(res.unwrap(), out_dir);
+}
+
+fn index_of_ext(name: string) -> int {
+    let i = len(name) - 1;
+    while i >= 0 {
+        if name.slice(i, i + 1) == "." {
+            return i;
+        }
+        i -= 1;
+    }
+    return -1;
+}
+
+/// Column x row contact sheet from evenly spaced frames.
+public fn contact_sheet(in_path: string, out_path: string, cols: int, rows: int, opts: map) {
+    let dur = progress.duration_for_tracking(in_path);
+    if dur <= 0.0 {
+        return err("cannot determine media duration for contact_sheet");
+    }
+    let total = cols * rows;
+    let width = i_opt(opts, "width", 320);
+    let graph = "fps=" + core.fstr(float(total) / dur, 4) + ",scale=" + string(width)
+        + ":-2,tile=" + string(cols) + "x" + string(rows);
+    let o = opts;
+    o.set("vf", graph);
+    let c = builder.cmd();
+    c.input(in_path);
+    c.vf(graph);
+    c.video_codec("mjpeg");
+    c.raw_argv(list("-q:v", "2"));
+    c.vframes(1);
+    c.output(out_path);
+    let argv = c.build();
+    let res = core.run(argv, map("overwrite", true, "progress", true));
+    if res.is_err() {
+        return res;
+    }
+    return finish(res.unwrap(), out_path);
+}
+
+/// Dump frames to out_dir as <prefix>_%05d.<ext>. opts: fps (default 1),
+/// start, stop, width, ext.
+public fn extract_frames(in_path: string, out_dir: string, opts: map) {
+    let ex = check_input(in_path);
+    if ex.is_err() {
+        return ex;
+    }
+    if not is_dir(out_dir) {
+        let created = dir_create(out_dir);
+        if created.is_err() {
+            return err("cannot create output directory: " + out_dir);
+        }
+    }
+    let prefix = s_opt(opts, "prefix", "frame");
+    let ext = s_opt(opts, "ext", "png");
+    let pattern = path_join(out_dir, prefix + "_%05d." + ext);
+    let c = builder.cmd();
+    let start = s_opt(opts, "start", "");
+    if len(start) > 0 {
+        c.ss(start);
+    }
+    let stop = s_opt(opts, "stop", "");
+    if len(stop) > 0 {
+        c.to(stop);
+    }
+    c.input(in_path);
+    c.vf("fps=" + core.fstr(f_opt(opts, "fps", 1.0), 4));
+    let w = i_opt(opts, "width", 0);
+    if w > 0 {
+        c.vf(filters.scale_width(w));
+    }
+    if ext == "jpg" or ext == "jpeg" {
+        c.video_codec("mjpeg");
+        c.raw_argv(list("-q:v", "2"));
+    } else {
+        c.video_codec("png");
+    }
+    c.output(pattern);
+    let argv = c.build();
+    let res = core.run(argv, map("overwrite", true, "progress", true));
+    if res.is_err() {
+        return res;
+    }
+    return finish(res.unwrap(), out_dir);
+}
+
+/// Build a video from an image sequence pattern, e.g. "img/frame_%04d.png".
+public fn frames_to_video(pattern: string, out_path: string, fps_v: float, opts: map) {
+    if not file_exists(dirname(pattern)) {
+        return err("image directory not found: " + dirname(pattern));
+    }
+    let c = builder.cmd();
+    c.input_fps(fps_v);
+    c.input(pattern);
+    let e = ext_of(out_path);
+    if is_audio_ext(e) {
+        return err("frames_to_video outputs video files");
+    }
+    let enc = apply_encoding(c, opts, out_path);
+    if enc.is_err() {
+        return enc;
+    }
+    c.output(out_path);
+    let argv = c.build();
+    let res = progress.run_tracked(argv, 0.0);
+    if res.is_err() {
+        return res;
+    }
+    return finish(res.unwrap(), out_path);
+}
+
+/// Slideshow from a list of image paths, each shown `per_image` seconds.
+/// opts: width, height (default 1280x720), fps (25), crossfade (sec, 0).
+public fn slideshow(images: list, out_path: string, per_image: float, opts: map) {
+    if len(images) < 1 {
+        return err("slideshow needs at least one image");
+    }
+    let i = 0;
+    while i < len(images) {
+        if not file_exists(string(images[i])) {
+            return err("image not found: " + string(images[i]));
+        }
+        i += 1;
+    }
+    let w = i_opt(opts, "width", 1280);
+    let h = i_opt(opts, "height", 720);
+    let fps_v = f_opt(opts, "fps", 25.0);
+    let frames_per = int(round(per_image * fps_v));
+    if frames_per < 1 {
+        frames_per = 1;
+    }
+    let use_xfade = f_opt(opts, "crossfade", 0.0) > 0.0;
+    let c = builder.cmd();
+    if use_xfade {
+        // build an xfade chain across all images
+        let parts = list();
+        let k = 0;
+        while k < len(images) {
+            parts.push("[" + string(k) + ":v]scale=" + string(w) + ":" + string(h)
+                + ":force_original_aspect_ratio=decrease,pad=" + string(w) + ":" + string(h)
+                + ":-1:-1:black,setsar=1[v" + string(k) + "]");
+            k += 1;
+        }
+        let dur_x = f_opt(opts, "crossfade", 0.5);
+        let chain = list();
+        k = 0;
+        while k < len(images) - 1 {
+            let offset = core.fstr(float(frames_per) / fps_v - dur_x, 3);
+            let a_label = "[v" + string(k) + "]";
+            let out_label = "[x" + string(k) + "]";
+            if k == 0 {
+                chain.push(a_label + "[v" + string(k + 1) + "]xfade=transition=fade:duration="
+                    + core.fstr(dur_x, 2) + ":offset=" + offset + out_label);
+            } else {
+                chain.push("[x" + string(k - 1) + "][v" + string(k + 1)
+                    + "]xfade=transition=fade:duration=" + core.fstr(dur_x, 2)
+                    + ":offset=" + core.fstr(float(frames_per) / fps_v * float(k) - dur_x, 3) + out_label);
+            }
+            k += 1;
+        }
+        let graph = filters.join(parts) + ";" + chain.join(";");
+        c.input_fps(fps_v);
+        c.input_loop(1);
+        let j = 0;
+        while j < len(images) {
+            c.input(string(images[j]));
+            j += 1;
+        }
+        c.filter_complex(graph);
+        c.map("[x" + string(len(images) - 2) + "]");
+    } else {
+        // concat-demuxer slideshow with per-image duration
+        let list_path = path_join(dirname(out_path), "spid3r_slideshow_" + string(now_ms()) + ".txt");
+        let lines = list();
+        let j = 0;
+        while j < len(images) {
+            lines.push("file '" + string(images[j]).replace("'", "'\\''") + "'");
+            lines.push("duration " + core.fstr(per_image, 3));
+            j += 1;
+        }
+        lines.push("file '" + string(images[len(images) - 1]).replace("'", "'\\''") + "'");
+        let written = write_file(list_path, lines.join("\n") + "\n");
+        if written.is_err() {
+            return err("cannot write slideshow list: " + string(written.unwrap_err()));
+        }
+        c.input_format("concat");
+        c.set_opt("safe", "0");
+        c.input(list_path);
+        c.vf("scale=" + string(w) + ":" + string(h) + ":force_original_aspect_ratio=decrease,pad="
+            + string(w) + ":" + string(h) + ":-1:-1:black,setsar=1,fps=" + core.fstr(fps_v, 3));
+        let enc = apply_encoding(c, opts, out_path);
+        if enc.is_err() {
+            try {
+                file_delete(list_path);
+            } catch (_e) {}
+            return enc;
+        }
+        c.output(out_path);
+        let argv = c.build();
+        let est = float(len(images)) * per_image;
+        let res = progress.run_tracked(argv, est);
+        try {
+            file_delete(list_path);
+        } catch (_e) {}
+        if res.is_err() {
+            return res;
+        }
+        return finish(res.unwrap(), out_path);
+    }
+    let enc = apply_encoding(c, opts, out_path);
+    if enc.is_err() {
+        return enc;
+    }
+    c.output(out_path);
+    let est = float(len(images)) * per_image;
+    let argv = c.build();
+    let res = progress.run_tracked(argv, est);
+    if res.is_err() {
+        return res;
+    }
+    return finish(res.unwrap(), out_path);
+}
+
+/// Audio waveform PNG. opts: width (1920), height (400), color.
+public fn waveform_image(in_path: string, out_path: string, opts: map) {
+    let ex = check_input(in_path);
+    if ex.is_err() {
+        return ex;
+    }
+    let w = i_opt(opts, "width", 1920);
+    let h = i_opt(opts, "height", 400);
+    let c = builder.cmd();
+    c.input(in_path);
+    c.filter_complex("[0:a]" + filters.waveform_pic(w, h, s_opt(opts, "color", "cyan")) + "[out]");
+    c.map("[out]");
+    c.vframes(1);
+    c.output(out_path);
+    let argv = c.build();
+    let res = core.run(argv, map("overwrite", true, "progress", false));
+    if res.is_err() {
+        return res;
+    }
+    return finish(res.unwrap(), out_path);
+}
+
+/// Audio spectrogram PNG.
+public fn spectrogram_image(in_path: string, out_path: string, opts: map) {
+    let ex = check_input(in_path);
+    if ex.is_err() {
+        return ex;
+    }
+    let w = i_opt(opts, "width", 1920);
+    let h = i_opt(opts, "height", 512);
+    let c = builder.cmd();
+    c.input(in_path);
+    c.filter_complex("[0:a]" + filters.spectrogram_pic(w, h) + "[out]");
+    c.map("[out]");
+    c.vframes(1);
+    c.output(out_path);
+    let argv = c.build();
+    let res = core.run(argv, map("overwrite", true, "progress", false));
+    if res.is_err() {
+        return res;
+    }
+    return finish(res.unwrap(), out_path);
+}
+
+// ---------------------------------------------------------------------------
+// concatenation
+// ---------------------------------------------------------------------------
+
+/// Concatenate videos. opts.mode: "auto" (default), "demuxer" (stream copy,
+/// requires matching codecs), "filter" (re-encodes, always works).
+public fn concat(files: list, out_path: string, opts: map) {
+    if len(files) < 2 {
+        return err("concat needs at least 2 files");
+    }
+    let i = 0;
+    while i < len(files) {
+        if not file_exists(string(files[i])) {
+            return err("input file not found: " + string(files[i]));
+        }
+        i += 1;
+    }
+    let mode = s_opt(opts, "mode", "auto");
+    if mode == "auto" {
+        let first_ext = ext_of(string(files[0]));
+        mode = "demuxer";
+        let j = 0;
+        while j < len(files) {
+            if ext_of(string(files[j])) != first_ext {
+                mode = "filter";
+            }
+            j += 1;
+        }
+    }
+    if mode == "demuxer" {
+        let list_path = path_join(dirname(out_path), "spid3r_concat_" + string(now_ms()) + ".txt");
+        let lines = list();
+        let j = 0;
+        while j < len(files) {
+            lines.push("file '" + string(files[j]).replace("'", "'\\''") + "'");
+            j += 1;
+        }
+        let written = write_file(list_path, lines.join("\n") + "\n");
+        if written.is_err() {
+            return err("cannot write concat list: " + string(written.unwrap_err()));
+        }
+        let c = builder.cmd();
+        c.input_format("concat");
+        c.set_opt("safe", "0");
+        c.input(list_path);
+        c.copy();
+        c.avoid_negative_ts("make_zero");
+        c.output(out_path);
+        let argv = c.build();
+        let total = 0.0;
+        let k = 0;
+        while k < len(files) {
+            total += progress.duration_for_tracking(string(files[k]));
+            k += 1;
+        }
+        let res = progress.run_tracked(argv, total);
+        try {
+            file_delete(list_path);
+        } catch (_e) {}
+        if res.is_err() {
+            return res;
+        }
+        let cap = res.unwrap();
+        if not bool(cap["ok"]) {
+            // fall back to re-encode concat on stream mismatch
+            let o2 = opts;
+            o2.set("mode", "filter");
+            return concat(files, out_path, o2);
+        }
+        return finish(cap, out_path);
+    }
+    // filter mode: re-encode everything through the concat filter
+    let n = len(files);
+    let has_a = true;
+    let ha = probe.has_audio(string(files[0]));
+    if ha.is_ok() {
+        has_a = bool(ha.unwrap());
+    }
+    let c = builder.cmd();
+    let k = 0;
+    while k < n {
+        c.input(string(files[k]));
+        k += 1;
+    }
+    let parts = list();
+    k = 0;
+    while k < n {
+        parts.push("[" + string(k) + ":v]");
+        if has_a {
+            parts.push("[" + string(k) + ":a]");
+        }
+        k += 1;
+    }
+    let head = parts.join("");
+    let graph = "";
+    if has_a {
+        graph = head + "concat=n=" + string(n) + ":v=1:a=1[v][a]";
+        c.filter_complex(graph);
+        c.map("[v]");
+        c.map("[a]");
+    } else {
+        graph = head + "concat=n=" + string(n) + ":v=1:a=0[v]";
+        c.filter_complex(graph);
+        c.map("[v]");
+        c.no_audio();
+    }
+    let enc = apply_encoding(c, opts, out_path);
+    if enc.is_err() {
+        return enc;
+    }
+    c.output(out_path);
+    let total = 0.0;
+    k = 0;
+    while k < n {
+        total += progress.duration_for_tracking(string(files[k]));
+        k += 1;
+    }
+    let res = progress.run_tracked(c.build(), total);
+    if res.is_err() {
+        return res;
+    }
+    return finish(res.unwrap(), out_path);
+}
+
+/// Mux a video with a new audio track (stream-copied video).
+public fn merge_av(video_path: string, audio_path: string, out_path: string, opts: map) {
+    return replace_audio(video_path, audio_path, out_path, opts);
+}
+
+// ---------------------------------------------------------------------------
+// size-targeted compression
+// ---------------------------------------------------------------------------
+
+/// Compress to approximately `target_mb` megabytes (bitrate computed from
+/// duration; audio gets 128 kbps). opts: audio_kbps (default 128).
+public fn compress(in_path: string, out_path: string, target_mb: float, opts: map) {
+    let ex = check_input(in_path);
+    if ex.is_err() {
+        return ex;
+    }
+    let dur = progress.duration_for_tracking(in_path);
+    if dur <= 0.0 {
+        return err("cannot determine duration for size targeting; use compress_quality instead");
+    }
+    let audio_kbps = f_opt(opts, "audio_kbps", 128.0);
+    let total_kbits = target_mb * 8.0 * 1024.0;
+    let video_kbps = total_kbits / dur - audio_kbps;
+    if video_kbps < 50.0 {
+        video_kbps = 50.0;
+    }
+    let c = builder.cmd();
+    c.input(in_path);
+    c.video_codec("libx264");
+    c.preset(s_opt(opts, "preset", "medium"));
+    c.bitrate(string(int(round(video_kbps))) + "k");
+    c.maxrate(string(int(round(video_kbps * 1.45))) + "k");
+    c.raw_argv(list("-bufsize", string(int(round(video_kbps * 2.0))) + "k"));
+    c.audio_codec(s_opt(opts, "audio_codec", "aac"));
+    c.audio_bitrate(string(int(round(audio_kbps))) + "k");
+    c.movflags("+faststart");
+    c.output(out_path);
+    let extra = l_opt(opts, "extra");
+    if len(extra) > 0 {
+        c.raw_argv(extra);
+    }
+    return tracked_run(c.build(), in_path, 1.0, out_path);
+}
+
+/// Compress by CRF quality instead of a size target.
+public fn compress_quality(in_path: string, out_path: string, crf_v: int, opts: map) {
+    let o = opts;
+    o.set("crf", crf_v);
+    return convert(in_path, out_path, o);
+}
+
+// ---------------------------------------------------------------------------
+// cover art & misc
+// ---------------------------------------------------------------------------
+
+/// Embed an image as cover art (mp3/flac/m4a/mp4).
+public fn embed_cover(in_path: string, image_path: string, out_path: string, opts: map) {
+    let ex1 = check_input(in_path);
+    if ex1.is_err() {
+        return ex1;
+    }
+    let ex2 = check_input(image_path);
+    if ex2.is_err() {
+        return ex2;
+    }
+    let img_ext = ext_of(image_path);
+    let codec = "mjpeg";
+    if img_ext == "png" {
+        codec = "png";
+    }
+    codec = s_opt(opts, "cover_codec", codec);
+    let c = builder.cmd();
+    c.input(in_path);
+    c.input(image_path);
+    c.map("0:a");
+    c.map("1:v");
+    c.audio_copy();
+    c.video_codec(codec);
+    c.metadata("s:v", "title=Album cover");
+    c.raw_argv(list("-disposition:v", "attached_pic"));
+    c.output(out_path);
+    let argv = c.build();
+    let res = core.run(argv, map("overwrite", true, "progress", false));
+    if res.is_err() {
+        return res;
+    }
+    return finish(res.unwrap(), out_path);
+}
+
+/// Extract embedded cover art to an image file.
+public fn extract_cover(in_path: string, out_path: string, opts: map) {
+    let info_res = probe.media_info(in_path);
+    if info_res.is_err() {
+        return info_res;
+    }
+    let info = info_res.unwrap();
+    let streams = info["streams"];
+    let pick = i_opt(opts, "index", 0);
+    let pic_idx = -1;
+    let seen = 0;
+    let i = 0;
+    while i < len(streams) {
+        let s = streams[i];
+        if s.has("codec_type") and string(s["codec_type"]) == "video" {
+            if s.has("disposition") {
+                let d = s["disposition"];
+                if d.has("attached_pic") and int(d["attached_pic"]) == 1 {
+                    if seen == pick {
+                        pic_idx = i;
+                    }
+                    seen += 1;
+                }
+            }
+        }
+        i += 1;
+    }
+    if pic_idx < 0 {
+        return err("no embedded cover art found in: " + in_path);
+    }
+    let c = builder.cmd();
+    c.input(in_path);
+    c.map("0:v:" + string(pic_idx));
+    c.video_copy();
+    c.output(out_path);
+    let argv = c.build();
+    let res = core.run(argv, map("overwrite", true, "progress", false));
+    if res.is_err() {
+        return res;
+    }
+    return finish(res.unwrap(), out_path);
+}
+
+/// Download a network media source (http/https/rtmp/rtsp/m3u8 URL) to a file.
+public fn download(url: string, out_path: string, opts: map) {
+    let o = opts;
+    o.set("hwaccel", "none");
+    return convert(url, out_path, o);
+}

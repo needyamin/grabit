@@ -1,0 +1,144 @@
+// meta.matrix — Metadata tags and chapter access.
+
+import "core" as core;
+import "builder" as builder;
+import "probe" as probe;
+
+/// Read the container tags (title, artist, album, date, ...).
+public fn read_tags(in_path: string) {
+    let res = probe.tags(in_path);
+    if res.is_err() {
+        return res;
+    }
+    return ok(res.unwrap()["format"]);
+}
+
+/// Read chapter maps from ffprobe.
+public fn read_chapters(in_path: string) {
+    return probe.chapters(in_path);
+}
+
+/// Set metadata tags, stream-copying the media.
+/// tags: map("title", "...", "artist", "...", ...).
+public fn set_tags(in_path: string, out_path: string, tags: map) {
+    if not file_exists(in_path) {
+        return err("input file not found: " + in_path);
+    }
+    let c = builder.cmd();
+    c.input(in_path);
+    c.copy();
+    let keys = tags.keys();
+    let i = 0;
+    while i < len(keys) {
+        c.metadata(string(keys[i]), string(tags[keys[i]]));
+        i += 1;
+    }
+    c.output(out_path);
+    let argv = c.build();
+    let res = core.run(argv, map("overwrite", true, "progress", false));
+    if res.is_err() {
+        return res;
+    }
+    let cap = res.unwrap();
+    if not bool(cap["ok"]) {
+        return err("set_tags failed: " + string(cap["stderr"]).trim());
+    }
+    return ok(map(
+        "output", out_path,
+        "ok", true,
+        "tags_set", len(keys),
+        "command", string(cap["command"]),
+        "duration_ms", int(cap["duration_ms"])
+    ));
+}
+
+/// Remove all metadata (including encoder markers).
+public fn strip_metadata(in_path: string, out_path: string, opts: map) {
+    if not file_exists(in_path) {
+        return err("input file not found: " + in_path);
+    }
+    let c = builder.cmd();
+    c.input(in_path);
+    c.map_metadata("-1");
+    c.raw_argv(list("-fflags", "+bitexact", "-flags:v", "+bitexact", "-flags:a", "+bitexact"));
+    c.copy();
+    c.output(out_path);
+    let argv = c.build();
+    let res = core.run(argv, map("overwrite", true, "progress", false));
+    if res.is_err() {
+        return res;
+    }
+    let cap = res.unwrap();
+    if not bool(cap["ok"]) {
+        return err("strip_metadata failed: " + string(cap["stderr"]).trim());
+    }
+    return ok(map(
+        "output", out_path,
+        "ok", true,
+        "command", string(cap["command"]),
+        "duration_ms", int(cap["duration_ms"])
+    ));
+}
+
+// ---------------------------------------------------------------------------
+// convenience tag setters (all stream-copy)
+// ---------------------------------------------------------------------------
+
+public fn set_title(in_path: string, out_path: string, title: string) {
+    return set_tags(in_path, out_path, map("title", title));
+}
+
+public fn set_artist(in_path: string, out_path: string, artist: string) {
+    return set_tags(in_path, out_path, map("artist", artist));
+}
+
+public fn set_album(in_path: string, out_path: string, album: string) {
+    return set_tags(in_path, out_path, map("album", album));
+}
+
+public fn set_date(in_path: string, out_path: string, date: string) {
+    return set_tags(in_path, out_path, map("date", date));
+}
+
+public fn set_comment(in_path: string, out_path: string, comment: string) {
+    return set_tags(in_path, out_path, map("comment", comment));
+}
+
+/// Set multiple common tags in one call (null/empty values are skipped).
+public fn set_info(in_path: string, out_path: string, title: string, artist: string, album: string, date: string) {
+    let tags = map();
+    if len(title.trim()) > 0 {
+        tags.set("title", title);
+    }
+    if len(artist.trim()) > 0 {
+        tags.set("artist", artist);
+    }
+    if len(album.trim()) > 0 {
+        tags.set("album", album);
+    }
+    if len(date.trim()) > 0 {
+        tags.set("date", date);
+    }
+    if len(tags.keys()) == 0 {
+        return err("set_info: nothing to set");
+    }
+    return set_tags(in_path, out_path, tags);
+}
+
+/// Update tags in place: re-muxes to a temporary file then replaces the
+/// original (the registry-safe atomic write of media metadata).
+public fn set_tags_inplace(in_path: string, tags: map) {
+    let tmp = in_path + ".spid3r_meta_tmp." + string(now_ms()) + "." + core.ext_of(in_path);
+    let res = set_tags(in_path, tmp, tags);
+    if res.is_err() {
+        try {
+            file_delete(tmp);
+        } catch (_e) {}
+        return res;
+    }
+    let ren = rename(tmp, in_path);
+    if ren.is_err() {
+        return err("in-place update failed on rename: " + string(ren.unwrap_err()));
+    }
+    return res;
+}

@@ -1,0 +1,514 @@
+// probe.matrix — ffprobe wrapper: complete media introspection via JSON.
+//
+// High-level getters (duration, resolution, codecs, fps, tags, ...) build on
+// media_info(); probe_raw() passes arbitrary arguments straight to ffprobe.
+
+import "core" as core;
+
+/// Run ffprobe with raw arguments and return a capture map:
+/// ok, code, stdout, stderr, duration_ms, command, bin, args.
+public fn probe_raw(argv: list) {
+    let bin_path = core.resolve_binary("ffprobe");
+    if len(bin_path) == 0 {
+        return err("ffprobe binary not found (set FFPROBE_PATH, use core.use_binary(\"ffprobe\", path), or install FFmpeg)");
+    }
+    let t0 = now_ms();
+    let res = exec_capture(bin_path, argv, null);
+    let ms = now_ms() - t0;
+    if res.is_err() {
+        return err("failed to execute ffprobe: " + string(res.unwrap_err()));
+    }
+    let cap = res.unwrap();
+    let code = int(cap["code"]);
+    return ok(map(
+        "ok", code == 0,
+        "code", code,
+        "stdout", string(cap["stdout"]),
+        "stderr", string(cap["stderr"]),
+        "duration_ms", ms,
+        "command", core.display_command(bin_path, argv),
+        "bin", bin_path,
+        "args", argv
+    ));
+}
+
+fn first_stream_of_type(streams: list, kind: string) -> map {
+    let i = 0;
+    while i < len(streams) {
+        let s = streams[i];
+        if s.has("codec_type") and string(s["codec_type"]) == kind {
+            return s;
+        }
+        i += 1;
+    }
+    return map();
+}
+
+fn streams_of_type(streams: list, kind: string) -> list {
+    let out = list();
+    let i = 0;
+    while i < len(streams) {
+        let s = streams[i];
+        if s.has("codec_type") and string(s["codec_type"]) == kind {
+            out.push(s);
+        }
+        i += 1;
+    }
+    return out;
+}
+
+fn attached_pic(s: map) -> bool {
+    if not s.has("disposition") {
+        return false;
+    }
+    let d = s["disposition"];
+    if d.has("attached_pic") {
+        return int(d["attached_pic"]) == 1;
+    }
+    return false;
+}
+
+/// Full media info as parsed ffprobe JSON (format, streams, chapters) with
+/// normalized convenience fields: duration, bitrate, width, height, fps,
+/// video_codec, audio_codec, has_video, has_audio, title, tags.
+public fn media_info(path: string) {
+    if not file_exists(path) {
+        return err("input file not found: " + path);
+    }
+    let res = probe_raw(list(
+        "-v", "error",
+        "-print_format", "json",
+        "-show_format", "-show_streams", "-show_chapters",
+        path
+    ));
+    if res.is_err() {
+        return res;
+    }
+    let cap = res.unwrap();
+    if not bool(cap["ok"]) {
+        return err("ffprobe failed: " + string(cap["stderr"]).trim());
+    }
+    let data = map();
+    try {
+        data = json_parse(string(cap["stdout"]));
+    } catch (e) {
+        return err("failed to parse ffprobe JSON: " + string(e));
+    }
+
+    let fmt = map();
+    if data.has("format") {
+        fmt = data["format"];
+    }
+    let streams = list();
+    if data.has("streams") {
+        streams = data["streams"];
+    }
+    let chapters = list();
+    if data.has("chapters") {
+        chapters = data["chapters"];
+    }
+
+    let out = map(
+        "format", fmt,
+        "streams", streams,
+        "chapters", chapters
+    );
+
+    if fmt.has("duration") {
+        out.set("duration", core.to_f(fmt["duration"]));
+    } else {
+        out.set("duration", -1.0);
+    }
+    if fmt.has("bit_rate") {
+        out.set("bitrate", core.to_i(fmt["bit_rate"]));
+    } else {
+        out.set("bitrate", 0);
+    }
+    if fmt.has("size") {
+        out.set("size_bytes", core.to_i(fmt["size"]));
+    }
+    if fmt.has("format_name") {
+        out.set("container", string(fmt["format_name"]));
+    }
+    if fmt.has("tags") {
+        out.set("tags", fmt["tags"]);
+        let tags = fmt["tags"];
+        if tags.has("title") {
+            out.set("title", string(tags["title"]));
+        }
+    }
+
+    let vs = streams_of_type(streams, "video");
+    let vids = list();
+    let i = 0;
+    while i < len(vs) {
+        if not attached_pic(vs[i]) {
+            vids.push(vs[i]);
+        }
+        i += 1;
+    }
+    out.set("video_streams", vids);
+    out.set("audio_streams", streams_of_type(streams, "audio"));
+    out.set("subtitle_streams", streams_of_type(streams, "subtitle"));
+
+    if len(vids) > 0 {
+        let v0 = vids[0];
+        out.set("has_video", true);
+        if v0.has("codec_name") {
+            out.set("video_codec", string(v0["codec_name"]));
+        }
+        if v0.has("width") {
+            out.set("width", int(v0["width"]));
+        }
+        if v0.has("height") {
+            out.set("height", int(v0["height"]));
+        }
+        let rate = "";
+        if v0.has("avg_frame_rate") {
+            rate = string(v0["avg_frame_rate"]);
+        }
+        if len(rate) == 0 or rate == "N/A" or rate == "0/0" {
+            if v0.has("r_frame_rate") {
+                rate = string(v0["r_frame_rate"]);
+            }
+        }
+        let fps_v = core.parse_fraction(rate);
+        out.set("fps", fps_v);
+        if v0.has("pix_fmt") {
+            out.set("pix_fmt", string(v0["pix_fmt"]));
+        }
+        if v0.has("duration") and float(out["duration"]) < 0.0 {
+            // duration missing on the container; fall back to the video stream
+            out.set("duration", core.to_f(v0["duration"]));
+        }
+    } else {
+        out.set("has_video", false);
+    }
+
+    let aus = out["audio_streams"];
+    if len(aus) > 0 {
+        let a0 = aus[0];
+        out.set("has_audio", true);
+        if a0.has("codec_name") {
+            out.set("audio_codec", string(a0["codec_name"]));
+        }
+        if a0.has("sample_rate") {
+            out.set("sample_rate", core.to_i(a0["sample_rate"]));
+        }
+        if a0.has("channels") {
+            out.set("channels", int(a0["channels"]));
+        }
+        if a0.has("bit_rate") {
+            out.set("audio_bitrate", core.to_i(a0["bit_rate"]));
+        }
+    } else {
+        out.set("has_audio", false);
+    }
+
+    return ok(out);
+}
+
+/// The ffprobe `format` section as a raw map ("" fields omitted by ffprobe).
+public fn format_of(path: string) {
+    let res = media_info(path);
+    if res.is_err() {
+        return res;
+    }
+    return ok(res.unwrap()["format"]);
+}
+
+/// All streams as raw ffprobe maps.
+public fn streams(path: string) {
+    let res = media_info(path);
+    if res.is_err() {
+        return res;
+    }
+    return ok(res.unwrap()["streams"]);
+}
+
+/// Media duration in seconds (-1.0 when unknown).
+public fn duration(path: string) {
+    let res = media_info(path);
+    if res.is_err() {
+        return res;
+    }
+    return ok(res.unwrap()["duration"]);
+}
+
+/// Width/height of the first video stream: ok(map("width", w, "height", h)).
+public fn dimensions(path: string) {
+    let res = media_info(path);
+    if res.is_err() {
+        return res;
+    }
+    let info = res.unwrap();
+    if not bool(info["has_video"]) {
+        return err("no video stream in: " + path);
+    }
+    return ok(map("width", info["width"], "height", info["height"]));
+}
+
+/// Frames per second of the first video stream (0.0 when unknown).
+public fn fps(path: string) {
+    let res = media_info(path);
+    if res.is_err() {
+        return res;
+    }
+    return ok(res.unwrap()["fps"]);
+}
+
+/// Codec names of every stream, in order.
+public fn codec_names(path: string) {
+    let res = media_info(path);
+    if res.is_err() {
+        return res;
+    }
+    let info = res.unwrap();
+    let names = list();
+    let streams = info["streams"];
+    let i = 0;
+    while i < len(streams) {
+        let s = streams[i];
+        if s.has("codec_name") {
+            names.push(string(s["codec_name"]));
+        }
+        i += 1;
+    }
+    return ok(names);
+}
+
+public fn has_video(path: string) {
+    let res = media_info(path);
+    if res.is_err() {
+        return res;
+    }
+    return ok(bool(res.unwrap()["has_video"]));
+}
+
+public fn has_audio(path: string) {
+    let res = media_info(path);
+    if res.is_err() {
+        return res;
+    }
+    return ok(bool(res.unwrap()["has_audio"]));
+}
+
+/// Overall bitrate in bits/second (0 when unknown).
+public fn bitrate(path: string) {
+    let res = media_info(path);
+    if res.is_err() {
+        return res;
+    }
+    return ok(res.unwrap()["bitrate"]);
+}
+
+/// Video stream maps for the file (raw ffprobe stream maps, cover art removed).
+public fn video_streams(path: string) {
+    let res = media_info(path);
+    if res.is_err() {
+        return res;
+    }
+    return ok(res.unwrap()["video_streams"]);
+}
+
+/// Audio stream maps for the file.
+public fn audio_streams(path: string) {
+    let res = media_info(path);
+    if res.is_err() {
+        return res;
+    }
+    return ok(res.unwrap()["audio_streams"]);
+}
+
+/// Subtitle stream maps for the file (codec_type "subtitle").
+public fn subtitle_streams(path: string) {
+    let res = media_info(path);
+    if res.is_err() {
+        return res;
+    }
+    return ok(res.unwrap()["subtitle_streams"]);
+}
+
+/// Audio sample rate in Hz of the first audio stream (0 when unknown).
+public fn sample_rate(path: string) {
+    let res = media_info(path);
+    if res.is_err() {
+        return res;
+    }
+    return ok(res.unwrap()["sample_rate"]);
+}
+
+/// Channel count of the first audio stream (0 when unknown).
+public fn channel_count(path: string) {
+    let res = media_info(path);
+    if res.is_err() {
+        return res;
+    }
+    return ok(res.unwrap()["channels"]);
+}
+
+/// Chapter maps for the file.
+public fn chapters(path: string) {
+    let res = media_info(path);
+    if res.is_err() {
+        return res;
+    }
+    return ok(res.unwrap()["chapters"]);
+}
+
+/// Frame count of the first video stream via -count_frames (slow: decodes
+/// the whole stream). Use frames_est() for the fast metadata-only estimate.
+public fn frames_exact(path: string) {
+    if not file_exists(path) {
+        return err("input file not found: " + path);
+    }
+    let res = probe_raw(list(
+        "-v", "error",
+        "-select_streams", "v:0",
+        "-count_frames",
+        "-print_format", "json",
+        "-show_entries", "stream=nb_read_frames",
+        path
+    ));
+    if res.is_err() {
+        return res;
+    }
+    let cap = res.unwrap();
+    if not bool(cap["ok"]) {
+        return err("ffprobe failed: " + string(cap["stderr"]).trim());
+    }
+    let data = map();
+    try {
+        data = json_parse(string(cap["stdout"]));
+    } catch (e) {
+        return err("failed to parse ffprobe JSON: " + string(e));
+    }
+    let streams = list();
+    if data.has("streams") {
+        streams = data["streams"];
+    }
+    if len(streams) == 0 {
+        return err("no video stream found");
+    }
+    let s = streams[0];
+    if s.has("nb_read_frames") {
+        return ok(core.to_i(s["nb_read_frames"]));
+    }
+    return err("frame count unavailable");
+}
+
+/// Fast frame-count estimate from stream metadata (0 when unknown).
+public fn frames_est(path: string) {
+    let res = media_info(path);
+    if res.is_err() {
+        return res;
+    }
+    let info = res.unwrap();
+    let vids = info["video_streams"];
+    if len(vids) == 0 {
+        return err("no video stream in: " + path);
+    }
+    let v0 = vids[0];
+    if v0.has("nb_frames") {
+        let n = core.to_i(v0["nb_frames"]);
+        if n > 0 {
+            return ok(n);
+        }
+    }
+    // duration * fps fallback
+    let dur = float(info["duration"]);
+    let f = float(info["fps"]);
+    if dur > 0.0 and f > 0.0 {
+        return ok(int(round(dur * f)));
+    }
+    return ok(0);
+}
+
+/// Show only selected entries: show_entries(path, spec) — e.g.
+/// show_entries(f, "stream=width,height:format=duration").
+public fn show_entries(path: string, spec: string) {
+    if not file_exists(path) {
+        return err("input file not found: " + path);
+    }
+    let res = probe_raw(list(
+        "-v", "error",
+        "-print_format", "json",
+        "-show_entries", spec,
+        path
+    ));
+    if res.is_err() {
+        return res;
+    }
+    let cap = res.unwrap();
+    if not bool(cap["ok"]) {
+        return err("ffprobe failed: " + string(cap["stderr"]).trim());
+    }
+    let data = map();
+    try {
+        data = json_parse(string(cap["stdout"]));
+    } catch (e) {
+        return err("failed to parse ffprobe JSON: " + string(e));
+    }
+    return ok(data);
+}
+
+/// Read container/stream tags: ok(map) merging format tags and stream tags
+/// under "format" and "streams".
+public fn tags(path: string) {
+    let res = media_info(path);
+    if res.is_err() {
+        return res;
+    }
+    let info = res.unwrap();
+    let out = map();
+    if info.has("tags") {
+        out.set("format", info["tags"]);
+    } else {
+        out.set("format", map());
+    }
+    let stream_tags = list();
+    let streams = info["streams"];
+    let i = 0;
+    while i < len(streams) {
+        let s = streams[i];
+        if s.has("tags") {
+            stream_tags.push(s["tags"]);
+        } else {
+            stream_tags.push(map());
+        }
+        i += 1;
+    }
+    out.set("streams", stream_tags);
+    return ok(out);
+}
+
+/// Human-readable one-line summary of a media file.
+public fn summarize(path: string) {
+    let res = media_info(path);
+    if res.is_err() {
+        return res;
+    }
+    let info = res.unwrap();
+    let dur = float(info["duration"]);
+    let w = int(info["width"]);
+    let h = int(info["height"]);
+    let fps_v = float(info["fps"]);
+    let parts = basename(path);
+    parts = parts + " | " + core.tstr(dur);
+    if bool(info["has_video"]) {
+        parts = parts + " | " + string(w) + "x" + string(h) + " @" + core.fstr(fps_v, 2) + "fps";
+        if info.has("video_codec") {
+            parts = parts + " | v:" + string(info["video_codec"]);
+        }
+    }
+    if bool(info["has_audio"]) {
+        if info.has("audio_codec") {
+            parts = parts + " | a:" + string(info["audio_codec"]);
+        }
+        if info.has("sample_rate") {
+            parts = parts + " " + string(info["sample_rate"]) + "Hz";
+        }
+    }
+    parts = parts + " | " + core.fstr(float(info["bitrate"]) / 1000.0, 0) + "kbps";
+    return ok(parts);
+}

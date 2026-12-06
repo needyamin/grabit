@@ -1,0 +1,286 @@
+// presets.matrix — Named codec/quality presets and hardware encoder helpers.
+//
+// Preset functions return raw argv token lists that feed straight into
+// builder.raw_argv() (or tasks via the "preset" option).
+
+import "core" as core;
+
+// ---------------------------------------------------------------------------
+// Video codec presets
+// ---------------------------------------------------------------------------
+
+/// x264 with a CRF quality ladder (crf 18 = visually lossless, 23 = default,
+/// 28 = small). preset: ultrafast..placebo (default "medium").
+public fn h264(crf: int = 23, preset: string = "medium") -> list {
+    return list("-c:v", "libx264", "-preset", preset, "-crf", string(crf), "-pix_fmt", "yuv420p");
+}
+
+/// Web-friendly H.264: CRF 21, faststart for instant playback.
+public fn h264_web() -> list {
+    return list("-c:v", "libx264", "-preset", "medium", "-crf", "21", "-pix_fmt", "yuv420p",
+        "-movflags", "+faststart", "-c:a", "aac", "-b:a", "128k");
+}
+
+/// H.265/HEVC: roughly half the bitrate of H.264 at the same quality.
+public fn h265(crf: int = 26) -> list {
+    return list("-c:v", "libx265", "-preset", "medium", "-crf", string(crf), "-pix_fmt", "yuv420p");
+}
+
+/// VP9 (WebM): slow encode, great quality/bitrate for web delivery.
+public fn vp9(crf: int = 32) -> list {
+    return list("-c:v", "libvpx-vp9", "-crf", string(crf), "-b:v", "0", "-pix_fmt", "yuv420p");
+}
+
+/// AV1 (SVT-AV1): next-gen compression, slow encode.
+public fn av1(crf: int = 32) -> list {
+    return list("-c:v", "libsvtav1", "-crf", string(crf), "-preset", "6", "-pix_fmt", "yuv420p");
+}
+
+/// Visually lossless archive preset.
+public fn archive() -> list {
+    return list("-c:v", "libx264", "-preset", "slow", "-crf", "18", "-pix_fmt", "yuv420p",
+        "-c:a", "flac");
+}
+
+/// Truly lossless H.264 (huge files, editing intermediates).
+public fn lossless() -> list {
+    return list("-c:v", "libx264", "-preset", "medium", "-qp", "0", "-c:a", "flac");
+}
+
+/// Fast preview encode (low CPU, quick turnaround).
+public fn fast_preview() -> list {
+    return list("-c:v", "libx264", "-preset", "veryfast", "-crf", "28", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "96k");
+}
+
+/// ProRes 422 (editing intermediates: FCP, Premiere, DaVinci).
+public fn prores(profile: int = 2) -> list {
+    return list("-c:v", "prores_ks", "-profile:v", string(profile), "-pix_fmt", "yuv422p10le",
+        "-c:a", "pcm_s16le");
+}
+
+/// Animation-optimized x264 (tune animation).
+public fn animation() -> list {
+    return list("-c:v", "libx264", "-preset", "medium", "-crf", "22", "-tune", "animation",
+        "-pix_fmt", "yuv420p");
+}
+
+// ---------------------------------------------------------------------------
+// Audio codec presets
+// ---------------------------------------------------------------------------
+
+/// MP3 at a constant bitrate.
+public fn mp3(kbps: int = 192) -> list {
+    return list("-c:a", "libmp3lame", "-b:a", string(kbps) + "k");
+}
+
+/// MP3 VBR (quality 0 = best, ~245kbps; 2 = standard ~190kbps).
+public fn mp3_vbr(q: int = 2) -> list {
+    return list("-c:a", "libmp3lame", "-q:a", string(q));
+}
+
+/// AAC (native encoder) at a constant bitrate.
+public fn aac(kbps: int = 192) -> list {
+    return list("-c:a", "aac", "-b:a", string(kbps) + "k");
+}
+
+/// Opus (WebM/OGG): best quality per bit at low rates.
+public fn opus(kbps: int = 128) -> list {
+    return list("-c:a", "libopus", "-b:a", string(kbps) + "k");
+}
+
+/// FLAC: lossless audio.
+public fn flac() -> list {
+    return list("-c:a", "flac");
+}
+
+/// Uncompressed PCM WAV.
+public fn wav() -> list {
+    return list("-c:a", "pcm_s16le");
+}
+
+/// Voice/podcast audio: mono AAC optimized for speech.
+public fn voice() -> list {
+    return list("-c:a", "aac", "-b:a", "64k", "-ac", "1");
+}
+
+// ---------------------------------------------------------------------------
+// Container flags
+// ---------------------------------------------------------------------------
+
+/// MP4/MOV flags: faststart moves the index to the front for streaming.
+public fn mp4_flags() -> list {
+    return list("-movflags", "+faststart");
+}
+
+/// Matroska (MKV) flags.
+public fn mkv_flags() -> list {
+    return list();
+}
+
+/// MPEG-TS flags (streaming segments).
+public fn ts_flags() -> list {
+    return list("-mpegts_flags", "+resend_headers");
+}
+
+// ---------------------------------------------------------------------------
+// Hardware (GPU) encoders, selected per OS
+// ---------------------------------------------------------------------------
+
+/// Hardware video codec name for this OS ("h264"/"h265" family).
+/// windows: NVENC (NVIDIA) -> AMF (AMD) -> QuickSync (Intel) is decided by
+/// what's installed; default is NVENC. macos: VideoToolbox. linux: VAAPI.
+public fn gpu_video_codec(os_name: string, family: string = "h264") -> string {
+    let hevc = family == "h265" or family == "hevc";
+    if os_name == "windows" {
+        if hevc {
+            return "hevc_nvenc";
+        }
+        return "h264_nvenc";
+    }
+    if os_name == "macos" {
+        if hevc {
+            return "hevc_videotoolbox";
+        }
+        return "h264_videotoolbox";
+    }
+    if hevc {
+        return "hevc_vaapi";
+    }
+    return "h264_vaapi";
+}
+
+/// Hardware encoder argument list for the current OS. quality is treated as
+/// a CRF-like value where the encoder supports it.
+public fn gpu_args(family: string = "h264", quality: int = 23) -> list {
+    let os_name = core.detect_os();
+    let codec = gpu_video_codec(os_name, family);
+    if os_name == "windows" {
+        if codec.ends_with("_nvenc") {
+            return list("-c:v", codec, "-preset", "p5", "-rc", "vbr", "-cq", string(quality));
+        }
+        if codec.ends_with("_qsv") {
+            return list("-c:v", codec, "-global_quality", string(quality));
+        }
+        if codec.ends_with("_amf") {
+            return list("-c:v", codec, "-quality", "balanced", "-rc", "cqp", "-qp_i", string(quality), "-qp_p", string(quality));
+        }
+    }
+    if os_name == "macos" {
+        // VideoToolbox is bitrate-driven; map quality to a target rate.
+        let rate = 6000000;
+        if quality >= 28 {
+            rate = 3000000;
+        }
+        if quality <= 20 {
+            rate = 12000000;
+        }
+        return list("-c:v", codec, "-b:v", string(rate), "-realtime", "1");
+    }
+    // VAAPI requires a hardware frame context; see tasks with opts.gpu == "vaapi".
+    return list("-c:v", codec, "-qp", string(quality));
+}
+
+/// Input-side hardware decode arguments (-hwaccel auto).
+public fn hwaccel_input_args(mode: string = "auto") -> list {
+    return list("-hwaccel", mode);
+}
+
+// ---------------------------------------------------------------------------
+// Named preset registry (used by tasks + the sffmpeg CLI --preset flag)
+// ---------------------------------------------------------------------------
+
+/// List of valid preset names for preset_args().
+public fn preset_names() -> list {
+    return list(
+        "h264", "h264_web", "h265", "vp9", "av1", "animation", "archive",
+        "lossless", "fast_preview", "prores",
+        "mp3", "mp3_vbr", "aac", "opus", "flac", "wav", "voice",
+        "h264_nvenc", "h265_nvenc", "h264_gpu", "h265_gpu"
+    );
+}
+
+/// Resolve a named preset to its argv token list.
+public fn preset_args(name: string) {
+    let n = string(name).trim().lower();
+    if n == "h264" {
+        return ok(h264(23, "medium"));
+    }
+    if n == "h264_web" or n == "web" {
+        return ok(h264_web());
+    }
+    if n == "h265" or n == "hevc" {
+        return ok(h265(26));
+    }
+    if n == "vp9" or n == "webm" {
+        return ok(vp9(32));
+    }
+    if n == "av1" {
+        return ok(av1(32));
+    }
+    if n == "animation" {
+        return ok(animation());
+    }
+    if n == "archive" {
+        return ok(archive());
+    }
+    if n == "lossless" {
+        return ok(lossless());
+    }
+    if n == "fast_preview" or n == "preview" {
+        return ok(fast_preview());
+    }
+    if n == "prores" {
+        return ok(prores(2));
+    }
+    if n == "mp3" {
+        return ok(mp3(192));
+    }
+    if n == "mp3_vbr" {
+        return ok(mp3_vbr(2));
+    }
+    if n == "aac" or n == "m4a" {
+        return ok(aac(192));
+    }
+    if n == "opus" {
+        return ok(opus(128));
+    }
+    if n == "flac" {
+        return ok(flac());
+    }
+    if n == "wav" {
+        return ok(wav());
+    }
+    if n == "voice" {
+        return ok(voice());
+    }
+    if n == "h264_nvenc" or n == "h264_gpu" or n == "gpu" {
+        return ok(gpu_args("h264", 23));
+    }
+    if n == "h265_nvenc" or n == "h265_gpu" {
+        return ok(gpu_args("h265", 26));
+    }
+    return err("unknown preset: " + string(name) + " (see preset_names())");
+}
+
+/// Map a human quality word to a CRF value (x264/x265 scale).
+/// quality: "lossless", "high", "medium", "low", "tiny".
+public fn crf_for(quality: string) {
+    let q = string(quality).trim().lower();
+    if q == "lossless" {
+        return ok(18);
+    }
+    if q == "high" {
+        return ok(20);
+    }
+    if q == "medium" {
+        return ok(23);
+    }
+    if q == "low" {
+        return ok(27);
+    }
+    if q == "tiny" {
+        return ok(32);
+    }
+    return err("unknown quality: " + string(quality));
+}

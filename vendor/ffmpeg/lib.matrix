@@ -1,0 +1,802 @@
+// lib.matrix — Public entry module for the Spid3r ffmpeg package.
+//
+// This facade re-exports the whole operational API so a single import
+// gives you everything:
+//
+//   import "ffmpeg/lib" as ff;
+//
+// Low-level string builders (src/filters.matrix) are imported directly
+// when composing raw filter graphs:
+//
+//   import "ffmpeg/filters" as filters;
+
+import "core" as core;
+import "probe" as probe;
+import "presets" as presets;
+import "progress" as progress;
+import "tasks" as tasks;
+import "streams" as strm;
+import "devices" as devices;
+import "subs" as subs;
+import "meta" as meta;
+import "batch" as batch;
+import "builder" as builder;
+
+public const VERSION: string = "0.1.0";
+
+// ---------------------------------------------------------------------------
+// engine & discovery (core)
+// ---------------------------------------------------------------------------
+
+public fn check_available() {
+    return core.check_available();
+}
+
+public fn resolve_binary(kind: string) -> string {
+    return core.resolve_binary(kind);
+}
+
+public fn use_binary(kind: string, path: string) -> bool {
+    return core.use_binary(kind, path);
+}
+
+public fn version_of(bin_path: string) -> string {
+    return core.version_of(bin_path);
+}
+
+public fn detect_os() -> string {
+    return core.detect_os();
+}
+
+public fn is_windows() -> bool {
+    return core.is_windows();
+}
+
+public fn is_macos() -> bool {
+    return core.is_macos();
+}
+
+public fn is_linux() -> bool {
+    return core.is_linux();
+}
+
+public fn null_output() -> string {
+    return core.null_output();
+}
+
+/// Run ffmpeg with raw, untouched arguments (full passthrough).
+public fn run_raw(argv: list) {
+    return core.run_raw(argv);
+}
+
+/// Managed ffmpeg run (quiet logs + machine progress + overwrite policy).
+public fn run(argv: list, opts: map) {
+    return core.run(argv, opts);
+}
+
+public fn parse_progress(text: string) -> map {
+    return core.parse_progress(text);
+}
+
+public fn display_command(bin_path: string, argv: list) -> string {
+    return core.display_command(bin_path, argv);
+}
+
+// value/time helpers
+public fn to_f(v) {
+    return core.to_f(v);
+}
+
+public fn to_i(v) {
+    return core.to_i(v);
+}
+
+public fn fstr(v: float, places: int = 3) -> string {
+    return core.fstr(v, places);
+}
+
+public fn tstr(sec: float) -> string {
+    return core.tstr(sec);
+}
+
+public fn parse_time(s: string) {
+    return core.parse_time(s);
+}
+
+public fn percent(done: float, total: float) -> int {
+    return core.percent(done, total);
+}
+
+public fn parse_rate(s: string) -> float {
+    return core.parse_rate(s);
+}
+
+public fn parse_fraction(s: string) -> float {
+    return core.parse_fraction(s);
+}
+
+public fn escape_filter_path(p: string) -> string {
+    return core.escape_filter_path(p);
+}
+
+public fn escape_drawtext(t: string) -> string {
+    return core.escape_drawtext(t);
+}
+
+public fn ext_of(p: string) -> string {
+    return core.ext_of(p);
+}
+
+public fn strip_ext(p: string) -> string {
+    return core.strip_ext(p);
+}
+
+// ---------------------------------------------------------------------------
+// command builder
+// ---------------------------------------------------------------------------
+
+/// New fluent ffmpeg command builder (returns FfmpegCmd).
+public fn cmd() {
+    return builder.cmd();
+}
+
+/// Wrap an existing argv list as a managed builder command.
+public fn from_argv(xs: list) {
+    return builder.from_argv(xs);
+}
+
+// ---------------------------------------------------------------------------
+// probing (ffprobe)
+// ---------------------------------------------------------------------------
+
+public fn probe_raw(argv: list) {
+    return probe.probe_raw(argv);
+}
+
+public fn media_info(path: string) {
+    return probe.media_info(path);
+}
+
+public fn format_of(path: string) {
+    return probe.format_of(path);
+}
+
+public fn streams(path: string) {
+    return probe.streams(path);
+}
+
+public fn duration(path: string) {
+    return probe.duration(path);
+}
+
+public fn dimensions(path: string) {
+    return probe.dimensions(path);
+}
+
+public fn fps(path: string) {
+    return probe.fps(path);
+}
+
+public fn codec_names(path: string) {
+    return probe.codec_names(path);
+}
+
+public fn has_video(path: string) {
+    return probe.has_video(path);
+}
+
+public fn has_audio(path: string) {
+    return probe.has_audio(path);
+}
+
+public fn bitrate(path: string) {
+    return probe.bitrate(path);
+}
+
+public fn video_streams(path: string) {
+    return probe.video_streams(path);
+}
+
+public fn audio_streams(path: string) {
+    return probe.audio_streams(path);
+}
+
+public fn subtitle_streams(path: string) {
+    return probe.subtitle_streams(path);
+}
+
+public fn sample_rate(path: string) {
+    return probe.sample_rate(path);
+}
+
+public fn channel_count(path: string) {
+    return probe.channel_count(path);
+}
+
+public fn chapters(path: string) {
+    return probe.chapters(path);
+}
+
+public fn frames_exact(path: string) {
+    return probe.frames_exact(path);
+}
+
+public fn frames_est(path: string) {
+    return probe.frames_est(path);
+}
+
+public fn show_entries(path: string, spec: string) {
+    return probe.show_entries(path, spec);
+}
+
+public fn tags(path: string) {
+    return probe.tags(path);
+}
+
+public fn summarize(path: string) {
+    return probe.summarize(path);
+}
+
+// ---------------------------------------------------------------------------
+// presets
+// ---------------------------------------------------------------------------
+
+public fn preset_names() -> list {
+    return presets.preset_names();
+}
+
+public fn preset_args(name: string) {
+    return presets.preset_args(name);
+}
+
+public fn crf_for(quality: string) {
+    return presets.crf_for(quality);
+}
+
+public fn gpu_args(family: string = "h264", quality: int = 23) -> list {
+    return presets.gpu_args(family, quality);
+}
+
+public fn gpu_video_codec(os_name: string, family: string = "h264") -> string {
+    return presets.gpu_video_codec(os_name, family);
+}
+
+public fn hwaccel_input_args(mode: string = "auto") -> list {
+    return presets.hwaccel_input_args(mode);
+}
+
+// ---------------------------------------------------------------------------
+// progress
+// ---------------------------------------------------------------------------
+
+public fn run_tracked(argv: list, total_duration: float) {
+    return progress.run_tracked(argv, total_duration);
+}
+
+public fn progress_line(p: map) -> string {
+    return progress.line(p);
+}
+
+public fn duration_for_tracking(path: string) -> float {
+    return progress.duration_for_tracking(path);
+}
+
+// ---------------------------------------------------------------------------
+// tasks — conversion
+// ---------------------------------------------------------------------------
+
+public fn convert(in_path: string, out_path: string, opts: map) {
+    return tasks.convert(in_path, out_path, opts);
+}
+
+public fn convert_copy(in_path: string, out_path: string, opts: map) {
+    return tasks.convert_copy(in_path, out_path, opts);
+}
+
+public fn remux(in_path: string, out_path: string, opts: map) {
+    return tasks.convert_copy(in_path, out_path, opts);
+}
+
+public fn repair(in_path: string, out_path: string, opts: map) {
+    return tasks.repair(in_path, out_path, opts);
+}
+
+public fn download(url: string, out_path: string, opts: map) {
+    return tasks.download(url, out_path, opts);
+}
+
+// ---------------------------------------------------------------------------
+// tasks — trim & geometry
+// ---------------------------------------------------------------------------
+
+public fn trim(in_path: string, out_path: string, start: string, end: string, opts: map) {
+    return tasks.trim(in_path, out_path, start, end, opts);
+}
+
+public fn extract_segment(in_path: string, out_path: string, start: string, seconds: float, opts: map) {
+    return tasks.extract_segment(in_path, out_path, start, seconds, opts);
+}
+
+public fn resize(in_path: string, out_path: string, w: int, h: int, opts: map) {
+    return tasks.resize(in_path, out_path, w, h, opts);
+}
+
+public fn crop(in_path: string, out_path: string, w: int, h: int, x: int, y: int, opts: map) {
+    return tasks.crop(in_path, out_path, w, h, x, y, opts);
+}
+
+public fn detect_crop(in_path: string, opts: map) {
+    return tasks.detect_crop(in_path, opts);
+}
+
+public fn auto_crop(in_path: string, out_path: string, opts: map) {
+    return tasks.auto_crop(in_path, out_path, opts);
+}
+
+public fn rotate(in_path: string, out_path: string, deg: int, opts: map) {
+    return tasks.rotate(in_path, out_path, deg, opts);
+}
+
+public fn flip_h(in_path: string, out_path: string, opts: map) {
+    return tasks.flip_h(in_path, out_path, opts);
+}
+
+public fn flip_v(in_path: string, out_path: string, opts: map) {
+    return tasks.flip_v(in_path, out_path, opts);
+}
+
+public fn mirror(in_path: string, out_path: string, opts: map) {
+    return tasks.mirror(in_path, out_path, opts);
+}
+
+// ---------------------------------------------------------------------------
+// tasks — speed / reverse / loop / fade
+// ---------------------------------------------------------------------------
+
+public fn speed(in_path: string, out_path: string, factor: float, opts: map) {
+    return tasks.speed(in_path, out_path, factor, opts);
+}
+
+public fn slow_motion(in_path: string, out_path: string, factor: float, opts: map) {
+    return tasks.slow_motion(in_path, out_path, factor, opts);
+}
+
+public fn reverse(in_path: string, out_path: string, opts: map) {
+    return tasks.reverse(in_path, out_path, opts);
+}
+
+public fn boomerang(in_path: string, out_path: string, opts: map) {
+    return tasks.boomerang(in_path, out_path, opts);
+}
+
+public fn loop_video(in_path: string, out_path: string, times: int, opts: map) {
+    return tasks.loop_video(in_path, out_path, times, opts);
+}
+
+public fn fade(in_path: string, out_path: string, opts: map) {
+    return tasks.fade(in_path, out_path, opts);
+}
+
+// ---------------------------------------------------------------------------
+// tasks — visual effects
+// ---------------------------------------------------------------------------
+
+public fn blur(in_path: string, out_path: string, sigma: float, opts: map) {
+    return tasks.blur(in_path, out_path, sigma, opts);
+}
+
+public fn sharpen(in_path: string, out_path: string, amount: float, opts: map) {
+    return tasks.sharpen(in_path, out_path, amount, opts);
+}
+
+public fn denoise(in_path: string, out_path: string, level: float, opts: map) {
+    return tasks.denoise(in_path, out_path, level, opts);
+}
+
+public fn deinterlace(in_path: string, out_path: string, mode: string, opts: map) {
+    return tasks.deinterlace(in_path, out_path, mode, opts);
+}
+
+public fn grayscale(in_path: string, out_path: string, opts: map) {
+    return tasks.grayscale(in_path, out_path, opts);
+}
+
+public fn sepia(in_path: string, out_path: string, opts: map) {
+    return tasks.sepia(in_path, out_path, opts);
+}
+
+public fn vignette(in_path: string, out_path: string, opts: map) {
+    return tasks.vignette(in_path, out_path, opts);
+}
+
+public fn pixelate(in_path: string, out_path: string, block: int, opts: map) {
+    return tasks.pixelate(in_path, out_path, block, opts);
+}
+
+public fn adjust(in_path: string, out_path: string, opts: map) {
+    return tasks.adjust(in_path, out_path, opts);
+}
+
+public fn hue_shift(in_path: string, out_path: string, deg: float, opts: map) {
+    return tasks.hue_shift(in_path, out_path, deg, opts);
+}
+
+public fn hdr_to_sdr(in_path: string, out_path: string, opts: map) {
+    return tasks.hdr_to_sdr(in_path, out_path, opts);
+}
+
+public fn stabilize(in_path: string, out_path: string, opts: map) {
+    return tasks.stabilize(in_path, out_path, opts);
+}
+
+// ---------------------------------------------------------------------------
+// tasks — compositing
+// ---------------------------------------------------------------------------
+
+public fn overlay_video(main_path: string, overlay_path: string, out_path: string, pos: string, opts: map) {
+    return tasks.overlay_video(main_path, overlay_path, out_path, pos, opts);
+}
+
+public fn watermark_image(main_path: string, image_path: string, out_path: string, pos: string, opts: map) {
+    return tasks.watermark_image(main_path, image_path, out_path, pos, opts);
+}
+
+public fn draw_text(in_path: string, out_path: string, text: string, opts: map) {
+    return tasks.draw_text(in_path, out_path, text, opts);
+}
+
+public fn side_by_side(a_path: string, b_path: string, out_path: string, opts: map) {
+    return tasks.side_by_side(a_path, b_path, out_path, opts);
+}
+
+public fn stack_vertical(a_path: string, b_path: string, out_path: string, opts: map) {
+    return tasks.stack_vertical(a_path, b_path, out_path, opts);
+}
+
+public fn blurred_background_fill(in_path: string, out_path: string, w: int, h: int, opts: map) {
+    return tasks.blurred_background_fill(in_path, out_path, w, h, opts);
+}
+
+// ---------------------------------------------------------------------------
+// tasks — audio
+// ---------------------------------------------------------------------------
+
+public fn extract_audio(in_path: string, out_path: string, opts: map) {
+    return tasks.extract_audio(in_path, out_path, opts);
+}
+
+public fn strip_audio(in_path: string, out_path: string, opts: map) {
+    return tasks.strip_audio(in_path, out_path, opts);
+}
+
+public fn replace_audio(video_path: string, audio_path: string, out_path: string, opts: map) {
+    return tasks.replace_audio(video_path, audio_path, out_path, opts);
+}
+
+public fn merge_av(video_path: string, audio_path: string, out_path: string, opts: map) {
+    return tasks.replace_audio(video_path, audio_path, out_path, opts);
+}
+
+public fn mix_audio(a_path: string, b_path: string, out_path: string, opts: map) {
+    return tasks.mix_audio(a_path, b_path, out_path, opts);
+}
+
+public fn volume(in_path: string, out_path: string, db: float, opts: map) {
+    return tasks.volume(in_path, out_path, db, opts);
+}
+
+public fn normalize_audio(in_path: string, out_path: string, opts: map) {
+    return tasks.normalize_audio(in_path, out_path, opts);
+}
+
+public fn pitch_shift(in_path: string, out_path: string, semitones: float, opts: map) {
+    return tasks.pitch_shift(in_path, out_path, semitones, opts);
+}
+
+public fn bass_boost(in_path: string, out_path: string, gain: float, opts: map) {
+    return tasks.bass_boost(in_path, out_path, gain, opts);
+}
+
+public fn eq_audio(in_path: string, out_path: string, opts: map) {
+    return tasks.eq_audio(in_path, out_path, opts);
+}
+
+public fn stereo_to_mono(in_path: string, out_path: string, opts: map) {
+    return tasks.stereo_to_mono(in_path, out_path, opts);
+}
+
+public fn mono_to_stereo(in_path: string, out_path: string, opts: map) {
+    return tasks.mono_to_stereo(in_path, out_path, opts);
+}
+
+public fn resample_audio(in_path: string, out_path: string, hz: int, opts: map) {
+    return tasks.resample_audio(in_path, out_path, hz, opts);
+}
+
+public fn remove_silence(in_path: string, out_path: string, opts: map) {
+    return tasks.remove_silence(in_path, out_path, opts);
+}
+
+public fn podcastify(in_path: string, out_path: string, opts: map) {
+    return tasks.podcastify(in_path, out_path, opts);
+}
+
+public fn ringtone(in_path: string, out_path: string, start: string, seconds: float, opts: map) {
+    return tasks.ringtone(in_path, out_path, start, seconds, opts);
+}
+
+// ---------------------------------------------------------------------------
+// tasks — gif & images
+// ---------------------------------------------------------------------------
+
+public fn gif(in_path: string, out_path: string, opts: map) {
+    return tasks.gif(in_path, out_path, opts);
+}
+
+public fn gif_from_images(pattern: string, out_path: string, fps_v: float, opts: map) {
+    return tasks.gif_from_images(pattern, out_path, fps_v, opts);
+}
+
+public fn gif_to_video(in_path: string, out_path: string, opts: map) {
+    return tasks.gif_to_video(in_path, out_path, opts);
+}
+
+public fn thumbnail(in_path: string, out_path: string, at: string, opts: map) {
+    return tasks.thumbnail(in_path, out_path, at, opts);
+}
+
+public fn thumbnails(in_path: string, out_dir: string, opts: map) {
+    return tasks.thumbnails(in_path, out_dir, opts);
+}
+
+public fn contact_sheet(in_path: string, out_path: string, cols: int, rows: int, opts: map) {
+    return tasks.contact_sheet(in_path, out_path, cols, rows, opts);
+}
+
+public fn extract_frames(in_path: string, out_dir: string, opts: map) {
+    return tasks.extract_frames(in_path, out_dir, opts);
+}
+
+public fn frames_to_video(pattern: string, out_path: string, fps_v: float, opts: map) {
+    return tasks.frames_to_video(pattern, out_path, fps_v, opts);
+}
+
+public fn slideshow(images: list, out_path: string, per_image: float, opts: map) {
+    return tasks.slideshow(images, out_path, per_image, opts);
+}
+
+public fn waveform_image(in_path: string, out_path: string, opts: map) {
+    return tasks.waveform_image(in_path, out_path, opts);
+}
+
+public fn spectrogram_image(in_path: string, out_path: string, opts: map) {
+    return tasks.spectrogram_image(in_path, out_path, opts);
+}
+
+// ---------------------------------------------------------------------------
+// tasks — concat & compression
+// ---------------------------------------------------------------------------
+
+public fn concat(files: list, out_path: string, opts: map) {
+    return tasks.concat(files, out_path, opts);
+}
+
+public fn compress(in_path: string, out_path: string, target_mb: float, opts: map) {
+    return tasks.compress(in_path, out_path, target_mb, opts);
+}
+
+public fn compress_quality(in_path: string, out_path: string, crf_v: int, opts: map) {
+    return tasks.compress_quality(in_path, out_path, crf_v, opts);
+}
+
+public fn embed_cover(in_path: string, image_path: string, out_path: string, opts: map) {
+    return tasks.embed_cover(in_path, image_path, out_path, opts);
+}
+
+public fn extract_cover(in_path: string, out_path: string, opts: map) {
+    return tasks.extract_cover(in_path, out_path, opts);
+}
+
+// ---------------------------------------------------------------------------
+// streams
+// ---------------------------------------------------------------------------
+
+public fn push_rtmp(in_path: string, url: string, opts: map) {
+    return strm.push_rtmp(in_path, url, opts);
+}
+
+public fn push_stream(in_path: string, url: string, muxer: string, opts: map) {
+    return strm.push_stream(in_path, url, muxer, opts);
+}
+
+public fn pull_stream(url: string, out_path: string, opts: map) {
+    return strm.pull_stream(url, out_path, opts);
+}
+
+public fn m3u8_to_mp4(url: string, out_path: string, opts: map) {
+    return strm.m3u8_to_mp4(url, out_path, opts);
+}
+
+public fn record_segment(url: string, seconds: float, out_path: string, opts: map) {
+    return strm.record_segment(url, seconds, out_path, opts);
+}
+
+public fn hls_pack(in_path: string, out_dir: string, opts: map) {
+    return strm.hls_pack(in_path, out_dir, opts);
+}
+
+public fn dash_pack(in_path: string, out_dir: string, opts: map) {
+    return strm.dash_pack(in_path, out_dir, opts);
+}
+
+public fn push_srt(in_path: string, url: string, opts: map) {
+    return strm.push_srt(in_path, url, opts);
+}
+
+public fn pull_srt(url: string, out_path: string, opts: map) {
+    return strm.pull_srt(url, out_path, opts);
+}
+
+public fn push_udp(in_path: string, addr: string, opts: map) {
+    return strm.push_udp(in_path, addr, opts);
+}
+
+public fn pull_udp(addr: string, out_path: string, opts: map) {
+    return strm.pull_udp(addr, out_path, opts);
+}
+
+public fn youtube_live(in_path: string, ingest_url: string, key: string, opts: map) {
+    return strm.youtube_live(in_path, ingest_url, key, opts);
+}
+
+public fn twitch_live(in_path: string, key: string, opts: map) {
+    return strm.twitch_live(in_path, key, opts);
+}
+
+// ---------------------------------------------------------------------------
+// devices & capture
+// ---------------------------------------------------------------------------
+
+public fn list_devices() {
+    return devices.list_devices();
+}
+
+public fn list_dshow_devices() {
+    return devices.list_dshow_devices();
+}
+
+public fn list_avfoundation_devices() {
+    return devices.list_avfoundation_devices();
+}
+
+public fn record_screen(out_path: string, opts: map) {
+    return devices.record_screen(out_path, opts);
+}
+
+public fn record_webcam(out_path: string, opts: map) {
+    return devices.record_webcam(out_path, opts);
+}
+
+public fn record_audio(out_path: string, opts: map) {
+    return devices.record_audio(out_path, opts);
+}
+
+public fn record_screen_and_cam(out_path: string, opts: map) {
+    return devices.record_screen_and_cam(out_path, opts);
+}
+
+public fn play(path: string, opts: map) {
+    return devices.play(path, opts);
+}
+
+// ---------------------------------------------------------------------------
+// subtitles
+// ---------------------------------------------------------------------------
+
+public fn list_subtitles(in_path: string) {
+    return subs.list_subtitles(in_path);
+}
+
+public fn extract_subtitle(in_path: string, out_path: string, stream_index: int, opts: map) {
+    return subs.extract_subtitle(in_path, out_path, stream_index, opts);
+}
+
+public fn extract_first_subtitle(in_path: string, out_path: string, opts: map) {
+    return subs.extract_first_subtitle(in_path, out_path, opts);
+}
+
+public fn extract_all_subtitles(in_path: string, out_dir: string, opts: map) {
+    return subs.extract_all_subtitles(in_path, out_dir, opts);
+}
+
+public fn convert_subtitle(in_path: string, out_path: string, opts: map) {
+    return subs.convert_subtitle(in_path, out_path, opts);
+}
+
+public fn burn_subtitles(in_path: string, sub_path: string, out_path: string, opts: map) {
+    return subs.burn_subtitles(in_path, sub_path, out_path, opts);
+}
+
+public fn shift_subtitles(in_path: string, sub_path: string, out_path: string, offset: float, opts: map) {
+    return subs.shift_subtitles(in_path, sub_path, out_path, offset, opts);
+}
+
+public fn add_subtitles(in_path: string, sub_path: string, out_path: string, opts: map) {
+    return subs.add_subtitles(in_path, sub_path, out_path, opts);
+}
+
+// ---------------------------------------------------------------------------
+// metadata
+// ---------------------------------------------------------------------------
+
+public fn read_tags(in_path: string) {
+    return meta.read_tags(in_path);
+}
+
+public fn read_chapters(in_path: string) {
+    return meta.read_chapters(in_path);
+}
+
+public fn set_tags(in_path: string, out_path: string, tags: map) {
+    return meta.set_tags(in_path, out_path, tags);
+}
+
+public fn set_tags_inplace(in_path: string, tags: map) {
+    return meta.set_tags_inplace(in_path, tags);
+}
+
+public fn strip_metadata(in_path: string, out_path: string, opts: map) {
+    return meta.strip_metadata(in_path, out_path, opts);
+}
+
+public fn set_title(in_path: string, out_path: string, title: string) {
+    return meta.set_title(in_path, out_path, title);
+}
+
+public fn set_artist(in_path: string, out_path: string, artist: string) {
+    return meta.set_artist(in_path, out_path, artist);
+}
+
+public fn set_album(in_path: string, out_path: string, album: string) {
+    return meta.set_album(in_path, out_path, album);
+}
+
+public fn set_date(in_path: string, out_path: string, date: string) {
+    return meta.set_date(in_path, out_path, date);
+}
+
+public fn set_comment(in_path: string, out_path: string, comment: string) {
+    return meta.set_comment(in_path, out_path, comment);
+}
+
+public fn set_info(in_path: string, out_path: string, title: string, artist: string, album: string, date: string) {
+    return meta.set_info(in_path, out_path, title, artist, album, date);
+}
+
+// ---------------------------------------------------------------------------
+// batch
+// ---------------------------------------------------------------------------
+
+public fn batch_convert(dir: string, out_dir: string, exts: list, new_ext: string, opts: map) {
+    return batch.batch_convert(dir, out_dir, exts, new_ext, opts);
+}
+
+public fn batch_compress(dir: string, out_dir: string, target_mb: float, opts: map) {
+    return batch.batch_compress(dir, out_dir, target_mb, opts);
+}
+
+public fn batch_resize(dir: string, out_dir: string, w: int, h: int, opts: map) {
+    return batch.batch_resize(dir, out_dir, w, h, opts);
+}
+
+public fn batch_extract_audio(dir: string, out_dir: string, exts: list, new_ext: string, opts: map) {
+    return batch.batch_extract_audio(dir, out_dir, exts, new_ext, opts);
+}
+
+public fn run_jobs(jobs: list, opts: map) {
+    return batch.run_jobs(jobs, opts);
+}
+
+public fn batch_summary_line(s: map) -> string {
+    return batch.summary_line(s);
+}

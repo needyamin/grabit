@@ -1,0 +1,415 @@
+// batch.matrix — Directory-scale processing with parallel workers.
+//
+// File lists are chunked round-robin across spid3r `spawn` tasks; each
+// worker runs ffmpeg through the normal engine and reports exactly one
+// result per input file through a channel. The parent collects exactly
+// len(files) messages and joins every worker — no shared mutable state,
+// no races. workers = 1 simply means one worker task.
+
+import "core" as core;
+import "tasks" as tasks;
+
+fn match_ext(name: string, exts: list) -> bool {
+    let e = core.ext_of(name);
+    let i = 0;
+    while i < len(exts) {
+        if e == string(exts[i]).lower() {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+fn files_in_dir(dir: string, exts: list) {
+    if not is_dir(dir) {
+        return err("directory not found: " + dir);
+    }
+    let entries_res = list_dir(dir);
+    if entries_res.is_err() {
+        return err("cannot list directory: " + dir);
+    }
+    let entries = entries_res.unwrap();
+    let out = list();
+    let i = 0;
+    while i < len(entries) {
+        let name = string(entries[i]);
+        let full = path_join(dir, name);
+        if is_file(full) and match_ext(name, exts) {
+            out.push(full);
+        }
+        i += 1;
+    }
+    if len(out) == 0 {
+        return err("no matching files in: " + dir);
+    }
+    return ok(out);
+}
+
+fn ensure_out_dir(out_dir: string) {
+    if len(out_dir) == 0 {
+        return ok(true);
+    }
+    if not is_dir(out_dir) {
+        let created = dir_create(out_dir);
+        if created.is_err() {
+            return err("cannot create output directory: " + out_dir);
+        }
+    }
+    return ok(true);
+}
+
+fn out_path_for(in_path: string, out_dir: string, new_ext: string) -> string {
+    let stem = basename(core.strip_ext(in_path));
+    let target = out_dir;
+    if len(target) == 0 {
+        target = dirname(in_path);
+    }
+    return path_join(target, stem + "." + new_ext);
+}
+
+fn summarize(results: list, started_ms: int) {
+    let ok_count = 0;
+    let fail_count = 0;
+    let i = 0;
+    while i < len(results) {
+        let r = results[i];
+        if r.has("ok") and bool(r["ok"]) {
+            ok_count += 1;
+        } else {
+            fail_count += 1;
+        }
+        i += 1;
+    }
+    return map(
+        "total", len(results),
+        "ok", ok_count,
+        "failed", fail_count,
+        "results", results,
+        "duration_ms", now_ms() - started_ms
+    );
+}
+
+fn chunkify(files: list, workers: int) -> list {
+    let chunks = list();
+    let i = 0;
+    while i < workers {
+        chunks.push(list());
+        i += 1;
+    }
+    let j = 0;
+    while j < len(files) {
+        // keep elements as-is: files are strings, run_jobs jobs are argv lists
+        chunks[j % workers].push(files[j]);
+        j += 1;
+    }
+    return chunks;
+}
+
+fn drain(handles: list) {
+    let i = 0;
+    while i < len(handles) {
+        handles[i].join();
+        i += 1;
+    }
+}
+
+fn collect(count: int, results_ch: channel) -> list {
+    let results = list();
+    let got = 0;
+    while got < count {
+        results.push(results_ch.recv());
+        got += 1;
+    }
+    return results;
+}
+
+/// Convert every matching file in `dir` to `new_ext`.
+/// opts: workers (default 1) plus any tasks.convert() option
+/// (preset, crf, gpu, width, height, scale_mode, ...).
+/// exts: source extensions to match (e.g. list("avi", "mov")).
+public fn batch_convert(dir: string, out_dir: string, exts: list, new_ext: string, opts: map) {
+    let started = now_ms();
+    let files = files_in_dir(dir, exts);
+    if files.is_err() {
+        return files;
+    }
+    let outd = ensure_out_dir(out_dir);
+    if outd.is_err() {
+        return outd;
+    }
+    let all = files.unwrap();
+    let workers = core.opt_int(opts, "workers", 1);
+    if workers < 1 {
+        workers = 1;
+    }
+    if workers > len(all) {
+        workers = len(all);
+    }
+    let results_ch = channel();
+    let chunks = chunkify(all, workers);
+    let handles = list();
+    let i = 0;
+    while i < len(chunks) {
+        if len(chunks[i]) > 0 {
+            let chunk = chunks[i];
+            handles.push(spawn fn() {
+                let k = 0;
+                while k < len(chunk) {
+                    let src = string(chunk[k]);
+                    let dst = out_path_for(src, out_dir, new_ext);
+                    let r = tasks.convert(src, dst, opts);
+                    if r.is_ok() {
+                        let m = r.unwrap();
+                        m.set("input", src);
+                        results_ch.send(m);
+                    } else {
+                        results_ch.send(map(
+                            "input", src,
+                            "output", dst,
+                            "ok", false,
+                            "error", string(r.unwrap_err())
+                        ));
+                    }
+                    k += 1;
+                }
+            });
+        }
+        i += 1;
+    }
+    let results = collect(len(all), results_ch);
+    drain(handles);
+    return ok(summarize(results, started));
+}
+
+/// Compress every video in `dir` to roughly `target_mb` each.
+/// opts: workers, src_exts (list), ext (output ext, default mp4), plus
+/// tasks.compress options (audio_kbps, preset, ...).
+public fn batch_compress(dir: string, out_dir: string, target_mb: float, opts: map) {
+    let started = now_ms();
+    let exts = core.opt_list(opts, "src_exts");
+    if len(exts) == 0 {
+        exts = list("mp4", "mkv", "avi", "mov", "webm", "ts", "flv", "wmv");
+    }
+    let files = files_in_dir(dir, exts);
+    if files.is_err() {
+        return files;
+    }
+    let outd = ensure_out_dir(out_dir);
+    if outd.is_err() {
+        return outd;
+    }
+    let all = files.unwrap();
+    let workers = core.opt_int(opts, "workers", 1);
+    if workers < 1 {
+        workers = 1;
+    }
+    if workers > len(all) {
+        workers = len(all);
+    }
+    let new_ext = core.opt_str(opts, "ext", "mp4");
+    let results_ch = channel();
+    let chunks = chunkify(all, workers);
+    let handles = list();
+    let i = 0;
+    while i < len(chunks) {
+        if len(chunks[i]) > 0 {
+            let chunk = chunks[i];
+            handles.push(spawn fn() {
+                let k = 0;
+                while k < len(chunk) {
+                    let src = string(chunk[k]);
+                    let dst = out_path_for(src, out_dir, new_ext);
+                    let r = tasks.compress(src, dst, target_mb, opts);
+                    if r.is_ok() {
+                        let m = r.unwrap();
+                        m.set("input", src);
+                        results_ch.send(m);
+                    } else {
+                        results_ch.send(map(
+                            "input", src,
+                            "output", dst,
+                            "ok", false,
+                            "error", string(r.unwrap_err())
+                        ));
+                    }
+                    k += 1;
+                }
+            });
+        }
+        i += 1;
+    }
+    let results = collect(len(all), results_ch);
+    drain(handles);
+    return ok(summarize(results, started));
+}
+
+/// Resize every video in `dir` to WxH (tasks.resize semantics).
+public fn batch_resize(dir: string, out_dir: string, w: int, h: int, opts: map) {
+    let started = now_ms();
+    let exts = core.opt_list(opts, "src_exts");
+    if len(exts) == 0 {
+        exts = list("mp4", "mkv", "avi", "mov", "webm", "ts", "flv", "wmv");
+    }
+    let files = files_in_dir(dir, exts);
+    if files.is_err() {
+        return files;
+    }
+    let outd = ensure_out_dir(out_dir);
+    if outd.is_err() {
+        return outd;
+    }
+    let all = files.unwrap();
+    let workers = core.opt_int(opts, "workers", 1);
+    if workers < 1 {
+        workers = 1;
+    }
+    if workers > len(all) {
+        workers = len(all);
+    }
+    let new_ext = core.opt_str(opts, "ext", "mp4");
+    let results_ch = channel();
+    let chunks = chunkify(all, workers);
+    let handles = list();
+    let i = 0;
+    while i < len(chunks) {
+        if len(chunks[i]) > 0 {
+            let chunk = chunks[i];
+            handles.push(spawn fn() {
+                let k = 0;
+                while k < len(chunk) {
+                    let src = string(chunk[k]);
+                    let dst = out_path_for(src, out_dir, new_ext);
+                    let r = tasks.resize(src, dst, w, h, opts);
+                    if r.is_ok() {
+                        let m = r.unwrap();
+                        m.set("input", src);
+                        results_ch.send(m);
+                    } else {
+                        results_ch.send(map(
+                            "input", src,
+                            "output", dst,
+                            "ok", false,
+                            "error", string(r.unwrap_err())
+                        ));
+                    }
+                    k += 1;
+                }
+            });
+        }
+        i += 1;
+    }
+    let results = collect(len(all), results_ch);
+    drain(handles);
+    return ok(summarize(results, started));
+}
+
+/// Extract audio from every matching file in `dir`.
+public fn batch_extract_audio(dir: string, out_dir: string, exts: list, new_ext: string, opts: map) {
+    let started = now_ms();
+    let files = files_in_dir(dir, exts);
+    if files.is_err() {
+        return files;
+    }
+    let outd = ensure_out_dir(out_dir);
+    if outd.is_err() {
+        return outd;
+    }
+    let all = files.unwrap();
+    let workers = core.opt_int(opts, "workers", 1);
+    if workers < 1 {
+        workers = 1;
+    }
+    if workers > len(all) {
+        workers = len(all);
+    }
+    let results_ch = channel();
+    let chunks = chunkify(all, workers);
+    let handles = list();
+    let i = 0;
+    while i < len(chunks) {
+        if len(chunks[i]) > 0 {
+            let chunk = chunks[i];
+            handles.push(spawn fn() {
+                let k = 0;
+                while k < len(chunk) {
+                    let src = string(chunk[k]);
+                    let dst = out_path_for(src, out_dir, new_ext);
+                    let r = tasks.extract_audio(src, dst, opts);
+                    if r.is_ok() {
+                        let m = r.unwrap();
+                        m.set("input", src);
+                        results_ch.send(m);
+                    } else {
+                        results_ch.send(map(
+                            "input", src,
+                            "output", dst,
+                            "ok", false,
+                            "error", string(r.unwrap_err())
+                        ));
+                    }
+                    k += 1;
+                }
+            });
+        }
+        i += 1;
+    }
+    let results = collect(len(all), results_ch);
+    drain(handles);
+    return ok(summarize(results, started));
+}
+
+/// Run raw ffmpeg argv jobs (list of argv lists) with parallel workers.
+/// opts: workers (default 1). Each job executes via the managed engine.
+public fn run_jobs(jobs: list, opts: map) {
+    let started = now_ms();
+    if len(jobs) == 0 {
+        return ok(map("total", 0, "ok", 0, "failed", 0, "results", list(), "duration_ms", 0));
+    }
+    let workers = core.opt_int(opts, "workers", 1);
+    if workers < 1 {
+        workers = 1;
+    }
+    if workers > len(jobs) {
+        workers = len(jobs);
+    }
+    let results_ch = channel();
+    let chunks = chunkify(jobs, workers);
+    let handles = list();
+    let i = 0;
+    while i < len(chunks) {
+        if len(chunks[i]) > 0 {
+            let chunk = chunks[i];
+            handles.push(spawn fn() {
+                let k = 0;
+                while k < len(chunk) {
+                    let argv = core.str_list(chunk[k]);
+                    let r = core.run(argv, map("overwrite", true, "progress", false));
+                    if r.is_ok() {
+                        let cap = r.unwrap();
+                        results_ch.send(map(
+                            "ok", bool(cap["ok"]),
+                            "code", int(cap["code"]),
+                            "command", string(cap["command"]),
+                            "stderr", string(cap["stderr"]),
+                            "duration_ms", int(cap["duration_ms"])
+                        ));
+                    } else {
+                        results_ch.send(map("ok", false, "error", string(r.unwrap_err())));
+                    }
+                    k += 1;
+                }
+            });
+        }
+        i += 1;
+    }
+    let results = collect(len(jobs), results_ch);
+    drain(handles);
+    return ok(summarize(results, started));
+}
+
+/// Human-readable batch summary line.
+public fn summary_line(s: map) -> string {
+    return string(s["ok"]) + " ok / " + string(s["failed"]) + " failed / "
+        + string(s["total"]) + " total in " + string(s["duration_ms"]) + " ms";
+}

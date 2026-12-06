@@ -1,0 +1,1241 @@
+// cli.matrix — Global CLI executable for the Spid3r ffmpeg package
+// (`spkg tool install ffmpeg` -> `sffmpeg`).
+//
+// Every command accepts --json for machine-readable output. `sffmpeg run`
+// and `sffmpeg probe` pass raw arguments straight to ffmpeg/ffprobe.
+
+import "lib" as ff;
+import "presets" as presets;
+
+fn print_usage() {
+    println("sffmpeg v" + ff.VERSION + " — Full-stack FFmpeg toolkit for Spid3r (" + ff.detect_os() + ")");
+    println("");
+    println("USAGE:");
+    println("  sffmpeg <command> [args...] [--json]");
+    println("  sffmpeg run -- <raw ffmpeg args...>");
+    println("  sffmpeg probe -- <raw ffprobe args...>");
+    println("");
+    println("INSPECT:");
+    println("  info <file>                     Full media info (container, streams, tags)");
+    println("  probe -- <ffprobe args>         Raw ffprobe passthrough");
+    println("  devices                         List capture devices (screen/cam/mic)");
+    println("  where                           Show resolved ffmpeg/ffprobe/ffplay paths");
+    println("");
+    println("CONVERT & TRIM:");
+    println("  convert <in> <out> [--preset P] [--crf N] [--gpu] [--res WxH] [--fps F]");
+    println("                                  [--start T] [--stop T] [--scale-mode fit|fill|force]");
+    println("                                  [--audio-codec C] [--audio-bitrate R] [--strip-meta]");
+    println("  remux <in> <out>                Stream-copy into a new container (no re-encode)");
+    println("  repair <in> <out>               Remux ignoring index errors");
+    println("  trim <in> <out> --from T [--to T] [--encode]");
+    println("  compress <in> <out> [--mb 50 | --crf 26]");
+    println("");
+    println("EFFECTS:");
+    println("  resize <in> <out> --w W --h H [--mode fit|fill|force]");
+    println("  crop <in> <out> --w W --h H [--x N] [--y N]");
+    println("  rotate <in> <out> <90|180|270> | flip <in> <out> h|v");
+    println("  speed <in> <out> <factor>       e.g. 2.0 = double speed");
+    println("  reverse <in> <out> | fade <in> <out> [--in-dur S] [--out-dur S]");
+    println("  blur <in> <out> <sigma> | sharpen <in> <out> <amount>");
+    println("  grayscale | sepia | vignette | pixelate <in> <out> <block>");
+    println("  normalize <in> <out>            EBU R128 loudness normalization");
+    println("");
+    println("AUDIO:");
+    println("  audio <in> <out.mp3|m4a|flac|wav|opus>   Extract audio track");
+    println("  volume <in> <out> <dB>                   -10 = quieter, 6 = louder");
+    println("  strip-audio <in> <out>");
+    println("  replace-audio <video> <audio> <out>");
+    println("");
+    println("IMAGES & GIF:");
+    println("  gif <in> <out> [--fps 15] [--w 480] [--start T] [--dur S]");
+    println("  thumb <in> <out.png> [--at 00:00:05] [--w 640]");
+    println("  frames <in> <dir> [--fps 1]");
+    println("  concat <out> <f1> <f2> ... [--mode auto|demuxer|filter]");
+    println("");
+    println("SUBTITLES & META:");
+    println("  subs <in> --list | subs <in> --extract <idx> <out> | subs <in> --burn <sub> <out>");
+    println("  meta <in> [--json] | meta <in> --set k=v k2=v2 --out <file> | meta <in> --strip <out>");
+    println("");
+    println("CAPTURE & PLAY:");
+    println("  record <screen|cam|audio|screencam> <out> [--fps F] [--dur S] [--device D]");
+    println("  play <file>                     Open in ffplay (blocks until closed)");
+    println("");
+    println("STREAM:");
+    println("  hls <in> <dir> [--seg 6]        Package as HLS (playlist.m3u8)");
+    println("  dash <in> <dir>                 Package as MPEG-DASH");
+    println("  pull <url> <out> [--copy]       Save a network stream (hls/rtsp/...)");
+    println("  push <in> <rtmp-url> [--copy]   Push to an RTMP endpoint");
+    println("");
+    println("BATCH:");
+    println("  batch <dir> <new-ext> [--exts avi,mov] [--out DIR] [--workers N] [--preset P]");
+    println("");
+    println("FLAGS:");
+    println("  --json                          Machine-readable JSON output");
+    println("  run -- <args...>                Raw ffmpeg passthrough (full control)");
+    println("  probe -- <args...>              Raw ffprobe passthrough");
+    println("  -h, --help | -V, --version");
+}
+
+fn emit_err(as_json: bool, msg: string, code: int) -> int {
+    if as_json {
+        println(json_write(map("ok", false, "error", msg)));
+    } else {
+        println("error: " + msg);
+    }
+    return code;
+}
+
+fn print_result(as_json: bool, res: map, label: string) {
+    if as_json {
+        println(json_write(res));
+        return;
+    }
+    if bool(res["ok"]) {
+        let out = label;
+        if res.has("output") {
+            out = string(res["output"]);
+        }
+        let line = "done: " + out + " (" + string(res["duration_ms"]) + " ms)";
+        if res.has("progress") {
+            let p = res["progress"];
+            if p.has("percent") and int(p["percent"]) >= 0 {
+                line = line + " | " + string(p["percent"]) + "%";
+            }
+        }
+        println(line);
+        return;
+    }
+    println("error: " + string(res["stderr"]).trim());
+}
+
+fn to_int_or(s: string, fallback: int) -> int {
+    try {
+        return int(s);
+    } catch (_e) {
+        return fallback;
+    }
+}
+
+fn to_float_or(s: string, fallback: float) -> float {
+    try {
+        return float(s);
+    } catch (_e) {
+        return fallback;
+    }
+}
+
+// Boolean flags that take no value.
+fn is_bool_flag(name: string) -> bool {
+    return name == "json" or name == "gpu" or name == "strip-meta" or name == "faststart"
+        or name == "nofaststart" or name == "copy" or name == "encode" or name == "list"
+        or name == "keep-audio" or name == "no-audio";
+}
+
+fn key_alias(k: string) -> string {
+    if k == "from" {
+        return "start";
+    }
+    if k == "to" {
+        return "stop";
+    }
+    if k == "w" {
+        return "width";
+    }
+    if k == "h" {
+        return "height";
+    }
+    if k == "res" {
+        return "resolution";
+    }
+    if k == "in-dur" {
+        return "fade_in";
+    }
+    if k == "out-dur" {
+        return "fade_out";
+    }
+    if k == "seg" {
+        return "segment_time";
+    }
+    if k == "dur" {
+        return "duration";
+    }
+    if k == "out" {
+        return "out_dir";
+    }
+    if k == "workers" {
+        return "workers";
+    }
+    return k;
+}
+
+fn parse_args(raw: list) -> map {
+    let pos = list();
+    let opts = map();
+    let flags = list();
+    let i = 0;
+    let raw_mode = false;
+    while i < len(raw) {
+        let a = string(raw[i]);
+        if raw_mode {
+            flags.push(a);
+            i += 1;
+            continue;
+        }
+        if a == "--" {
+            raw_mode = true;
+            i += 1;
+            continue;
+        }
+        if a.starts_with("--") {
+            let body = a.slice(2, len(a));
+            let eq = body.index_of("=");
+            let key = body;
+            let value = "";
+            if eq > 0 {
+                key = body.slice(0, eq);
+                value = body.slice(eq + 1, len(body));
+            }
+            if len(value) == 0 and not is_bool_flag(key) {
+                // take next arg as the value
+                if i + 1 < len(raw) {
+                    value = string(raw[i + 1]);
+                    i += 1;
+                }
+            }
+            if is_bool_flag(key) {
+                if value == "false" or value == "0" {
+                    opts.set(key_alias(key), false);
+                } else {
+                    opts.set(key_alias(key), true);
+                }
+            } else {
+                opts.set(key_alias(key), value);
+            }
+        } elif a.starts_with("-") and len(a) > 1 and a != "-" {
+            flags.push(a);
+        } else {
+            pos.push(a);
+        }
+        i += 1;
+    }
+    return map("pos", pos, "opts", opts, "flags", flags);
+}
+
+fn need(pos: list, idx: int, as_json: bool, what: string, usage: string) -> bool {
+    if len(pos) <= idx {
+        emit_err(as_json, "missing argument: " + what + "  (usage: " + usage + ")", 2);
+        return false;
+    }
+    return true;
+}
+
+fn cmd_info(as_json: bool, pos: list) -> int {
+    if not need(pos, 1, as_json, "<file>", "sffmpeg info <file>") {
+        return 2;
+    }
+    let res = ff.media_info(string(pos[1]));
+    if res.is_err() {
+        return emit_err(as_json, string(res.unwrap_err()), 1);
+    }
+    let info = res.unwrap();
+    if as_json {
+        println(json_write(info));
+        return 0;
+    }
+    println("file:      " + string(pos[1]));
+    if info.has("container") {
+        println("container: " + string(info["container"]));
+    }
+    println("duration:  " + ff.tstr(float(info["duration"])) + " (" + ff.fstr(float(info["duration"]), 2) + " s)");
+    println("bitrate:   " + string(info["bitrate"]) + " bps");
+    if bool(info["has_video"]) {
+        println("video:     " + string(info["video_codec"]) + " " + string(info["width"]) + "x"
+            + string(info["height"]) + " @" + ff.fstr(float(info["fps"]), 3) + " fps, "
+            + string(info["pix_fmt"]));
+    }
+    if bool(info["has_audio"]) {
+        println("audio:     " + string(info["audio_codec"]) + " " + string(info["sample_rate"])
+            + " Hz, " + string(info["channels"]) + " ch");
+    }
+    let subs = info["subtitle_streams"];
+    if len(subs) > 0 {
+        println("subs:      " + string(len(subs)) + " stream(s)");
+    }
+    let tags = info["tags"];
+    if tags.has("title") {
+        println("title:     " + string(tags["title"]));
+    }
+    let streams = info["streams"];
+    println("streams:   " + string(len(streams)));
+    let i = 0;
+    while i < len(streams) {
+        let s = streams[i];
+        let desc = "  #" + string(s["index"]) + " " + string(s["codec_type"]) + " " + string(s["codec_name"]);
+        if string(s["codec_type"]) == "video" and s.has("width") {
+            desc = desc + " " + string(s["width"]) + "x" + string(s["height"]);
+        }
+        if string(s["codec_type"]) == "audio" and s.has("sample_rate") {
+            desc = desc + " " + string(s["sample_rate"]) + "Hz";
+        }
+        println(desc);
+        i += 1;
+    }
+    return 0;
+}
+
+fn cmd_convert(as_json: bool, pos: list, opts: map) -> int {
+    if not need(pos, 1, as_json, "<input>", "sffmpeg convert <in> <out>") {
+        return 2;
+    }
+    if not need(pos, 2, as_json, "<output>", "sffmpeg convert <in> <out>") {
+        return 2;
+    }
+    let res = ff.convert(string(pos[1]), string(pos[2]), opts);
+    if res.is_err() {
+        return emit_err(as_json, string(res.unwrap_err()), 1);
+    }
+    let cap = res.unwrap();
+    if not bool(cap["ok"]) {
+        if as_json {
+            println(json_write(cap));
+        } else {
+            println("error: " + string(cap["stderr"]).trim());
+        }
+        return 1;
+    }
+    print_result(as_json, cap, string(pos[2]));
+    return 0;
+}
+
+fn cmd_convert_copy(as_json: bool, pos: list) -> int {
+    if not need(pos, 1, as_json, "<input>", "sffmpeg remux <in> <out>") {
+        return 2;
+    }
+    if not need(pos, 2, as_json, "<output>", "sffmpeg remux <in> <out>") {
+        return 2;
+    }
+    let res = ff.convert_copy(string(pos[1]), string(pos[2]), map());
+    if res.is_err() {
+        return emit_err(as_json, string(res.unwrap_err()), 1);
+    }
+    let cap = res.unwrap();
+    if not bool(cap["ok"]) {
+        if as_json {
+            println(json_write(cap));
+        } else {
+            println("error: " + string(cap["stderr"]).trim());
+        }
+        return 1;
+    }
+    print_result(as_json, cap, string(pos[2]));
+    return 0;
+}
+
+fn cmd_trim(as_json: bool, pos: list, opts: map) -> int {
+    if not need(pos, 1, as_json, "<input>", "sffmpeg trim <in> <out> --from T --to T") {
+        return 2;
+    }
+    if not need(pos, 2, as_json, "<output>", "sffmpeg trim <in> <out> --from T --to T") {
+        return 2;
+    }
+    if not opts.has("start") {
+        return emit_err(as_json, "trim needs --from T (and optional --to T)", 2);
+    }
+    let end = "";
+    if opts.has("stop") {
+        end = string(opts["stop"]);
+    }
+    let mode = "copy";
+    if bool(opts["encode"]) {
+        mode = "encode";
+    }
+    let o = map("mode", mode);
+    let res = ff.trim(string(pos[1]), string(pos[2]), string(opts["start"]), end, o);
+    if res.is_err() {
+        return emit_err(as_json, string(res.unwrap_err()), 1);
+    }
+    let cap = res.unwrap();
+    if not bool(cap["ok"]) {
+        if as_json {
+            println(json_write(cap));
+        } else {
+            println("error: " + string(cap["stderr"]).trim());
+        }
+        return 1;
+    }
+    print_result(as_json, cap, string(pos[2]));
+    return 0;
+}
+
+fn cmd_gif(as_json: bool, pos: list, opts: map) -> int {
+    if not need(pos, 1, as_json, "<input>", "sffmpeg gif <in> <out> [--fps F] [--w W]") {
+        return 2;
+    }
+    if not need(pos, 2, as_json, "<output>", "sffmpeg gif <in> <out>") {
+        return 2;
+    }
+    let o = map();
+    if opts.has("fps") {
+        o.set("fps", to_float_or(string(opts["fps"]), 15.0));
+    }
+    if opts.has("width") {
+        o.set("width", to_int_or(string(opts["width"]), 480));
+    }
+    if opts.has("start") {
+        o.set("start", string(opts["start"]));
+    }
+    if opts.has("duration") {
+        o.set("duration", string(opts["duration"]));
+    }
+    if opts.has("dither") {
+        o.set("dither", string(opts["dither"]));
+    }
+    let res = ff.gif(string(pos[1]), string(pos[2]), o);
+    if res.is_err() {
+        return emit_err(as_json, string(res.unwrap_err()), 1);
+    }
+    let cap = res.unwrap();
+    if not bool(cap["ok"]) {
+        if as_json {
+            println(json_write(cap));
+        } else {
+            println("error: " + string(cap["stderr"]).trim());
+        }
+        return 1;
+    }
+    print_result(as_json, cap, string(pos[2]));
+    return 0;
+}
+
+fn cmd_compress(as_json: bool, pos: list, opts: map) -> int {
+    if not need(pos, 1, as_json, "<input>", "sffmpeg compress <in> <out> [--mb 50 | --crf 26]") {
+        return 2;
+    }
+    if not need(pos, 2, as_json, "<output>", "sffmpeg compress <in> <out>") {
+        return 2;
+    }
+    if opts.has("crf") {
+        let res = ff.compress_quality(string(pos[1]), string(pos[2]), to_int_or(string(opts["crf"]), 26), map());
+        if res.is_err() {
+            return emit_err(as_json, string(res.unwrap_err()), 1);
+        }
+        let cap = res.unwrap();
+        if not bool(cap["ok"]) {
+            if as_json {
+                println(json_write(cap));
+            } else {
+                println("error: " + string(cap["stderr"]).trim());
+            }
+            return 1;
+        }
+        print_result(as_json, cap, string(pos[2]));
+        return 0;
+    }
+    let mb = to_float_or(s_or(opts, "mb", "20"), 20.0);
+    let res = ff.compress(string(pos[1]), string(pos[2]), mb, map());
+    if res.is_err() {
+        return emit_err(as_json, string(res.unwrap_err()), 1);
+    }
+    let cap = res.unwrap();
+    if not bool(cap["ok"]) {
+        if as_json {
+            println(json_write(cap));
+        } else {
+            println("error: " + string(cap["stderr"]).trim());
+        }
+        return 1;
+    }
+    print_result(as_json, cap, string(pos[2]));
+    return 0;
+}
+
+fn s_or(opts: map, key: string, fallback: string) -> string {
+    if opts.has(key) {
+        return string(opts[key]);
+    }
+    return fallback;
+}
+
+fn cmd_concat(as_json: bool, pos: list, opts: map) -> int {
+    if len(pos) < 3 {
+        return emit_err(as_json, "usage: sffmpeg concat <out> <f1> <f2> [...]", 2);
+    }
+    let files = list();
+    let i = 2;
+    while i < len(pos) {
+        files.push(string(pos[i]));
+        i += 1;
+    }
+    let o = map();
+    if opts.has("mode") {
+        o.set("mode", string(opts["mode"]));
+    }
+    let res = ff.concat(files, string(pos[1]), o);
+    if res.is_err() {
+        return emit_err(as_json, string(res.unwrap_err()), 1);
+    }
+    let cap = res.unwrap();
+    if not bool(cap["ok"]) {
+        if as_json {
+            println(json_write(cap));
+        } else {
+            println("error: " + string(cap["stderr"]).trim());
+        }
+        return 1;
+    }
+    print_result(as_json, cap, string(pos[1]));
+    return 0;
+}
+
+fn cmd_resize(as_json: bool, pos: list, opts: map) -> int {
+    if not need(pos, 1, as_json, "<input>", "sffmpeg resize <in> <out> --w W --h H") {
+        return 2;
+    }
+    if not need(pos, 2, as_json, "<output>", "sffmpeg resize <in> <out> --w W --h H") {
+        return 2;
+    }
+    let w = to_int_or(s_or(opts, "width", "0"), 0);
+    let h = to_int_or(s_or(opts, "height", "0"), 0);
+    if w <= 0 or h <= 0 {
+        return emit_err(as_json, "resize needs --w W and --h H", 2);
+    }
+    let o = map("width", w, "height", h);
+    if opts.has("scale_mode") {
+        o.set("scale_mode", string(opts["scale_mode"]));
+    }
+    let res = ff.resize(string(pos[1]), string(pos[2]), w, h, o);
+    if res.is_err() {
+        return emit_err(as_json, string(res.unwrap_err()), 1);
+    }
+    let cap = res.unwrap();
+    if not bool(cap["ok"]) {
+        if as_json {
+            println(json_write(cap));
+        } else {
+            println("error: " + string(cap["stderr"]).trim());
+        }
+        return 1;
+    }
+    print_result(as_json, cap, string(pos[2]));
+    return 0;
+}
+
+fn cmd_watermark(as_json: bool, pos: list, opts: map) -> int {
+    if len(pos) < 4 {
+        return emit_err(as_json, "usage: sffmpeg watermark <in> <image> <out> [--pos br] [--opacity 0.8]", 2);
+    }
+    let o = map();
+    if opts.has("pos") {
+        o.set("pos", string(opts["pos"]));
+    } else {
+        o.set("pos", "bottomright");
+    }
+    if opts.has("opacity") {
+        o.set("opacity", to_float_or(string(opts["opacity"]), 1.0));
+    }
+    if opts.has("width") {
+        o.set("width", to_int_or(string(opts["width"]), 480));
+    }
+    let pos_name = string(o["pos"]);
+    let res = ff.watermark_image(string(pos[1]), string(pos[2]), string(pos[3]), pos_name, o);
+    if res.is_err() {
+        return emit_err(as_json, string(res.unwrap_err()), 1);
+    }
+    let cap = res.unwrap();
+    if not bool(cap["ok"]) {
+        if as_json {
+            println(json_write(cap));
+        } else {
+            println("error: " + string(cap["stderr"]).trim());
+        }
+        return 1;
+    }
+    print_result(as_json, cap, string(pos[3]));
+    return 0;
+}
+
+fn cmd_volume(as_json: bool, pos: list) -> int {
+    if len(pos) < 4 {
+        return emit_err(as_json, "usage: sffmpeg volume <in> <out> <dB>", 2);
+    }
+    let res = ff.volume(string(pos[1]), string(pos[2]), to_float_or(string(pos[3]), 0.0), map());
+    if res.is_err() {
+        return emit_err(as_json, string(res.unwrap_err()), 1);
+    }
+    let cap = res.unwrap();
+    if not bool(cap["ok"]) {
+        if as_json {
+            println(json_write(cap));
+        } else {
+            println("error: " + string(cap["stderr"]).trim());
+        }
+        return 1;
+    }
+    print_result(as_json, cap, string(pos[2]));
+    return 0;
+}
+
+fn cmd_simple_effect(as_json: bool, pos: list, name: string) -> int {
+    if not need(pos, 1, as_json, "<input>", "sffmpeg " + name + " <in> <out>") {
+        return 2;
+    }
+    if not need(pos, 2, as_json, "<output>", "sffmpeg " + name + " <in> <out>") {
+        return 2;
+    }
+    let o = map();
+    let res = err("unreachable");
+    if name == "grayscale" {
+        res = ff.grayscale(string(pos[1]), string(pos[2]), o);
+    } elif name == "sepia" {
+        res = ff.sepia(string(pos[1]), string(pos[2]), o);
+    } elif name == "vignette" {
+        res = ff.vignette(string(pos[1]), string(pos[2]), o);
+    } elif name == "normalize" {
+        res = ff.normalize_audio(string(pos[1]), string(pos[2]), o);
+    } elif name == "reverse" {
+        res = ff.reverse(string(pos[1]), string(pos[2]), o);
+    } elif name == "strip-audio" {
+        res = ff.strip_audio(string(pos[1]), string(pos[2]), o);
+    }
+    if res.is_err() {
+        return emit_err(as_json, string(res.unwrap_err()), 1);
+    }
+    let cap = res.unwrap();
+    if not bool(cap["ok"]) {
+        if as_json {
+            println(json_write(cap));
+        } else {
+            println("error: " + string(cap["stderr"]).trim());
+        }
+        return 1;
+    }
+    print_result(as_json, cap, string(pos[2]));
+    return 0;
+}
+
+fn cmd_valued_effect(as_json: bool, pos: list, opts: map, name: string) -> int {
+    if not need(pos, 1, as_json, "<input>", "sffmpeg " + name + " <in> <out> <value>") {
+        return 2;
+    }
+    if not need(pos, 2, as_json, "<output>", "sffmpeg " + name + " <in> <out> <value>") {
+        return 2;
+    }
+    if not need(pos, 3, as_json, "<value>", "sffmpeg " + name + " <in> <out> <value>") {
+        return 2;
+    }
+    let v = string(pos[3]);
+    let res = err("unreachable");
+    if name == "speed" {
+        res = ff.speed(string(pos[1]), string(pos[2]), to_float_or(v, 1.0), map());
+    } elif name == "rotate" {
+        res = ff.rotate(string(pos[1]), string(pos[2]), to_int_or(v, 90), map());
+    } elif name == "blur" {
+        res = ff.blur(string(pos[1]), string(pos[2]), to_float_or(v, 5.0), map());
+    } elif name == "sharpen" {
+        res = ff.sharpen(string(pos[1]), string(pos[2]), to_float_or(v, 1.0), map());
+    } elif name == "pixelate" {
+        res = ff.pixelate(string(pos[1]), string(pos[2]), to_int_or(v, 16), map());
+    } elif name == "denoise" {
+        res = ff.denoise(string(pos[1]), string(pos[2]), to_float_or(v, 4.0), map());
+    } elif name == "flip" {
+        if v == "v" or v == "vertical" {
+            res = ff.flip_v(string(pos[1]), string(pos[2]), map());
+        } else {
+            res = ff.flip_h(string(pos[1]), string(pos[2]), map());
+        }
+    }
+    if res.is_err() {
+        return emit_err(as_json, string(res.unwrap_err()), 1);
+    }
+    let cap = res.unwrap();
+    if not bool(cap["ok"]) {
+        if as_json {
+            println(json_write(cap));
+        } else {
+            println("error: " + string(cap["stderr"]).trim());
+        }
+        return 1;
+    }
+    print_result(as_json, cap, string(pos[2]));
+    return 0;
+}
+
+fn cmd_subs(as_json: bool, pos: list, opts: map) -> int {
+    if not need(pos, 1, as_json, "<file>", "sffmpeg subs <in> --list | --extract idx out | --burn sub out") {
+        return 2;
+    }
+    let src = string(pos[1]);
+    if bool(s_or(opts, "list", "false") == "true" or (opts.has("list") and bool(opts["list"]))) {
+        let res = ff.list_subtitles(src);
+        if res.is_err() {
+            return emit_err(as_json, string(res.unwrap_err()), 1);
+        }
+        let streams = res.unwrap();
+        if as_json {
+            println(json_write(streams));
+            return 0;
+        }
+        let i = 0;
+        while i < len(streams) {
+            let s = streams[i];
+            println("  #" + string(s["index"]) + " " + string(s["codec"]) + " lang=" + string(s["lang"]));
+            i += 1;
+        }
+        return 0;
+    }
+    if opts.has("extract") and len(pos) >= 3 {
+        let idx = to_int_or(string(opts["extract"]), 0);
+        let res = ff.extract_subtitle(src, string(pos[2]), idx, map());
+        if res.is_err() {
+            return emit_err(as_json, string(res.unwrap_err()), 1);
+        }
+        let cap = res.unwrap();
+        println("done: " + string(cap["output"]) + " (" + string(cap["duration_ms"]) + " ms)");
+        return 0;
+    }
+    if opts.has("extract-all") and len(pos) >= 3 {
+        let res = ff.extract_all_subtitles(src, string(pos[2]), map());
+        if res.is_err() {
+            return emit_err(as_json, string(res.unwrap_err()), 1);
+        }
+        let cap = res.unwrap();
+        println("done: " + string(cap["count"]) + " subtitle file(s)");
+        return 0;
+    }
+    if opts.has("burn") and len(pos) >= 4 {
+        let res = ff.burn_subtitles(src, string(opts["burn"]), string(pos[3]), map());
+        if res.is_err() {
+            return emit_err(as_json, string(res.unwrap_err()), 1);
+        }
+        let cap = res.unwrap();
+        println("done: " + string(cap["output"]) + " (" + string(cap["duration_ms"]) + " ms)");
+        return 0;
+    }
+    return emit_err(as_json, "subs needs one of: --list | --extract <idx> <out> | --extract-all <dir> | --burn <sub> <out>", 2);
+}
+
+fn cmd_meta(as_json: bool, pos: list, opts: map) -> int {
+    if not need(pos, 1, as_json, "<file>", "sffmpeg meta <in> [--json] | --set k=v --out out | --strip out") {
+        return 2;
+    }
+    let src = string(pos[1]);
+    if opts.has("set") {
+        if not opts.has("out_dir") and not opts.has("output_file") {
+            return emit_err(as_json, "meta --set needs --out <file>", 2);
+        }
+        let tags = map();
+        let pairs = string(opts["set"]).split(",");
+        let i = 0;
+        while i < len(pairs) {
+            let kv = string(pairs[i]).split("=");
+            if len(kv) == 2 {
+                tags.set(kv[0].trim(), kv[1].trim());
+            }
+            i += 1;
+        }
+        let res = ff.set_tags(src, string(opts["out_dir"]), tags);
+        if res.is_err() {
+            return emit_err(as_json, string(res.unwrap_err()), 1);
+        }
+        println("done: tags written");
+        return 0;
+    }
+    if bool(opts.has("strip")) {
+        let dest = "";
+        if opts.has("out_dir") {
+            dest = string(opts["out_dir"]);
+        }
+        if len(dest) == 0 {
+            return emit_err(as_json, "meta --strip needs --out <file>", 2);
+        }
+        let res = ff.strip_metadata(src, dest, map());
+        if res.is_err() {
+            return emit_err(as_json, string(res.unwrap_err()), 1);
+        }
+        println("done: metadata stripped -> " + dest);
+        return 0;
+    }
+    let res = ff.read_tags(src);
+    if res.is_err() {
+        return emit_err(as_json, string(res.unwrap_err()), 1);
+    }
+    if as_json {
+        println(json_write(res.unwrap()));
+        return 0;
+    }
+    let tags = res.unwrap();
+    let keys = tags.keys();
+    let i = 0;
+    while i < len(keys) {
+        println(string(keys[i]) + ": " + string(tags[keys[i]]));
+        i += 1;
+    }
+    return 0;
+}
+
+fn cmd_devices(as_json: bool) -> int {
+    let res = ff.list_devices();
+    if res.is_err() {
+        return emit_err(as_json, string(res.unwrap_err()), 1);
+    }
+    let devs = res.unwrap();
+    if as_json {
+        println(json_write(devs));
+        return 0;
+    }
+    let vids = devs["video"];
+    println("video devices:");
+    let i = 0;
+    while i < len(vids) {
+        println("  " + string(vids[i]));
+        i += 1;
+    }
+    let auds = devs["audio"];
+    println("audio devices:");
+    i = 0;
+    while i < len(auds) {
+        println("  " + string(auds[i]));
+        i += 1;
+    }
+    return 0;
+}
+
+fn cmd_record(as_json: bool, pos: list, opts: map) -> int {
+    if not need(pos, 1, as_json, "<kind>", "sffmpeg record <screen|cam|audio|screencam> <out>") {
+        return 2;
+    }
+    if not need(pos, 2, as_json, "<output>", "sffmpeg record <kind> <out>") {
+        return 2;
+    }
+    let kind = string(pos[1]).trim().lower();
+    let out_path = string(pos[2]);
+    let o = map();
+    if opts.has("fps") {
+        o.set("fps", to_float_or(string(opts["fps"]), 30.0));
+    }
+    if opts.has("duration") {
+        o.set("duration", to_int_or(string(opts["duration"]), 0));
+    }
+    if opts.has("device") {
+        o.set("device", string(opts["device"]));
+    }
+    if opts.has("audio-device") {
+        o.set("audio_device", string(opts["audio-device"]));
+        o.set("audio_device_name", string(opts["audio-device"]));
+    }
+    if opts.has("mic") {
+        o.set("mic", string(opts["mic"]));
+    }
+    if opts.has("x") {
+        o.set("x", to_int_or(string(opts["x"]), 0));
+        o.set("y", to_int_or(s_or(opts, "y", "0"), 0));
+    }
+    if opts.has("width") {
+        o.set("width", to_int_or(string(opts["width"]), 0));
+        o.set("height", to_int_or(s_or(opts, "height", "0"), 0));
+    }
+    if opts.has("pip-width") {
+        o.set("pip_width", to_int_or(string(opts["pip-width"]), 360));
+    }
+    let res = err("unreachable");
+    if kind == "screen" {
+        res = ff.record_screen(out_path, o);
+    } elif kind == "cam" or kind == "webcam" {
+        res = ff.record_webcam(out_path, o);
+    } elif kind == "audio" or kind == "mic" {
+        res = ff.record_audio(out_path, o);
+    } elif kind == "screencam" {
+        res = ff.record_screen_and_cam(out_path, o);
+    } else {
+        return emit_err(as_json, "unknown record kind: " + kind + " (screen|cam|audio|screencam)", 2);
+    }
+    if res.is_err() {
+        return emit_err(as_json, string(res.unwrap_err()), 1);
+    }
+    let cap = res.unwrap();
+    if not bool(cap["ok"]) {
+        if as_json {
+            println(json_write(cap));
+        } else {
+            println("error: " + string(cap["stderr"]).trim());
+        }
+        return 1;
+    }
+    print_result(as_json, cap, out_path);
+    return 0;
+}
+
+fn cmd_stream(as_json: bool, pos: list, opts: map, kind: string) -> int {
+    let res = err("unreachable");
+    if kind == "hls" or kind == "dash" {
+        if len(pos) < 3 {
+            return emit_err(as_json, "usage: sffmpeg " + kind + " <in> <dir>", 2);
+        }
+        let o = map();
+        if opts.has("segment_time") {
+            o.set("segment_time", to_float_or(string(opts["segment_time"]), 6.0));
+        }
+        if opts.has("copy") {
+            o.set("copy", true);
+        }
+        if kind == "hls" {
+            res = ff.hls_pack(string(pos[1]), string(pos[2]), o);
+        } else {
+            res = ff.dash_pack(string(pos[1]), string(pos[2]), o);
+        }
+        if res.is_err() {
+            return emit_err(as_json, string(res.unwrap_err()), 1);
+        }
+        let cap = res.unwrap();
+        println("done: " + string(cap["output"]));
+        return 0;
+    }
+    if kind == "pull" {
+        if len(pos) < 3 {
+            return emit_err(as_json, "usage: sffmpeg pull <url> <out>", 2);
+        }
+        let o = map();
+        if bool(opts.has("copy") and opts["copy"]) {
+            o.set("copy", true);
+        }
+        res = ff.pull_stream(string(pos[1]), string(pos[2]), o);
+        if res.is_err() {
+            return emit_err(as_json, string(res.unwrap_err()), 1);
+        }
+        let cap = res.unwrap();
+        println("done: " + string(cap["output"]));
+        return 0;
+    }
+    if kind == "push" {
+        if len(pos) < 3 {
+            return emit_err(as_json, "usage: sffmpeg push <in> <rtmp-url>", 2);
+        }
+        let o = map();
+        if bool(opts.has("copy") and opts["copy"]) {
+            o.set("copy", true);
+        }
+        res = ff.push_rtmp(string(pos[1]), string(pos[2]), o);
+        if res.is_err() {
+            return emit_err(as_json, string(res.unwrap_err()), 1);
+        }
+        let cap = res.unwrap();
+        println("done: pushed to " + string(cap["output"]));
+        return 0;
+    }
+    return emit_err(as_json, "unknown stream command: " + kind, 2);
+}
+
+fn cmd_batch(as_json: bool, pos: list, opts: map) -> int {
+    if not need(pos, 1, as_json, "<dir>", "sffmpeg batch <dir> <new-ext> [--exts a,b] [--out DIR]") {
+        return 2;
+    }
+    if not need(pos, 2, as_json, "<new-ext>", "sffmpeg batch <dir> <new-ext>") {
+        return 2;
+    }
+    let dir = string(pos[1]);
+    let new_ext = string(pos[2]);
+    let exts = list();
+    if opts.has("exts") {
+        let parts = string(opts["exts"]).split(",");
+        let i = 0;
+        while i < len(parts) {
+            exts.push(string(parts[i]).trim().lower());
+            i += 1;
+        }
+    } else {
+        exts = list("mp4", "mkv", "avi", "mov", "webm", "ts", "flv", "wmv");
+    }
+    let out_dir = s_or(opts, "out_dir", "");
+    let o = map("workers", to_int_or(s_or(opts, "workers", "1"), 1));
+    if opts.has("preset") {
+        o.set("preset", string(opts["preset"]));
+    }
+    if opts.has("crf") {
+        o.set("crf", to_int_or(string(opts["crf"]), -1));
+    }
+    if opts.has("width") {
+        o.set("width", to_int_or(string(opts["width"]), 0));
+        o.set("height", to_int_or(s_or(opts, "height", "0"), 0));
+    }
+    let res = ff.batch_convert(dir, out_dir, exts, new_ext, o);
+    if res.is_err() {
+        return emit_err(as_json, string(res.unwrap_err()), 1);
+    }
+    let summary = res.unwrap();
+    if as_json {
+        println(json_write(summary));
+        return 0;
+    }
+    println(ff.batch_summary_line(summary));
+    let results = summary["results"];
+    let i = 0;
+    while i < len(results) {
+        let r = results[i];
+        if bool(r["ok"]) {
+            println("  ok: " + string(r["input"]) + " -> " + string(r["output"]));
+        } else {
+            println("  FAILED: " + string(r["input"]) + " (" + s_or(r, "error", "unknown") + ")");
+        }
+        i += 1;
+    }
+    return 0;
+}
+
+fn cmd_where(as_json: bool) -> int {
+    let res = ff.check_available();
+    if res.is_err() {
+        return emit_err(as_json, string(res.unwrap_err()), 1);
+    }
+    let env_info = res.unwrap();
+    if as_json {
+        println(json_write(env_info));
+        return 0;
+    }
+    println("ffmpeg:  " + string(env_info["ffmpeg"]));
+    println("ffprobe: " + string(env_info["ffprobe"]));
+    println("ffplay:  " + string(env_info["ffplay"]));
+    println("version: " + string(env_info["version"]));
+    println("os:      " + string(env_info["os"]));
+    return 0;
+}
+
+fn main() {
+    let parsed = parse_args(args());
+    let pos = parsed["pos"];
+    let opts = parsed["opts"];
+    let flags = parsed["flags"];
+
+    let as_json = bool(s_or(opts, "json", "false") == "true" or (opts.has("json") and bool(opts["json"])));
+
+    if len(pos) == 0 {
+        print_usage();
+        return 0;
+    }
+
+    let sub = string(pos[0]).trim().lower();
+    if sub == "help" {
+        print_usage();
+        return 0;
+    }
+    if sub == "version" {
+        if as_json {
+            println(json_write(map("name", "sffmpeg", "version", ff.VERSION, "os", ff.detect_os())));
+        } else {
+            println("sffmpeg " + ff.VERSION + " (" + ff.detect_os() + ")");
+        }
+        return 0;
+    }
+    if sub == "where" {
+        return cmd_where(as_json);
+    }
+    if sub == "info" {
+        return cmd_info(as_json, pos);
+    }
+    if sub == "convert" {
+        return cmd_convert(as_json, pos, opts);
+    }
+    if sub == "remux" {
+        return cmd_convert_copy(as_json, pos);
+    }
+    if sub == "repair" {
+        if len(pos) < 3 {
+            return emit_err(as_json, "usage: sffmpeg repair <in> <out>", 2);
+        }
+        let res = ff.repair(string(pos[1]), string(pos[2]), map());
+        if res.is_err() {
+            return emit_err(as_json, string(res.unwrap_err()), 1);
+        }
+        let cap = res.unwrap();
+        print_result(as_json, cap, string(pos[2]));
+        return 0;
+    }
+    if sub == "trim" {
+        return cmd_trim(as_json, pos, opts);
+    }
+    if sub == "compress" {
+        return cmd_compress(as_json, pos, opts);
+    }
+    if sub == "gif" {
+        return cmd_gif(as_json, pos, opts);
+    }
+    if sub == "audio" {
+        if len(pos) < 3 {
+            return emit_err(as_json, "usage: sffmpeg audio <in> <out.mp3|m4a|flac|wav|opus>", 2);
+        }
+        return cmd_convert(as_json, pos, opts);
+    }
+    if sub == "concat" {
+        return cmd_concat(as_json, pos, opts);
+    }
+    if sub == "resize" {
+        return cmd_resize(as_json, pos, opts);
+    }
+    if sub == "watermark" {
+        return cmd_watermark(as_json, pos, opts);
+    }
+    if sub == "volume" {
+        return cmd_volume(as_json, pos);
+    }
+    if sub == "normalize" or sub == "grayscale" or sub == "sepia" or sub == "vignette"
+        or sub == "reverse" or sub == "strip-audio" {
+        return cmd_simple_effect(as_json, pos, sub);
+    }
+    if sub == "speed" or sub == "rotate" or sub == "blur" or sub == "sharpen"
+        or sub == "pixelate" or sub == "denoise" or sub == "flip" {
+        return cmd_valued_effect(as_json, pos, opts, sub);
+    }
+    if sub == "thumb" {
+        if len(pos) < 3 {
+            return emit_err(as_json, "usage: sffmpeg thumb <in> <out.png> [--at T] [--w W]", 2);
+        }
+        let o = map();
+        if opts.has("at") {
+            o.set("at", string(opts["at"]));
+        }
+        if opts.has("width") {
+            o.set("width", to_int_or(string(opts["width"]), 0));
+        }
+        let at = s_or(o, "at", "00:00:01");
+        let res = ff.thumbnail(string(pos[1]), string(pos[2]), at, o);
+        if res.is_err() {
+            return emit_err(as_json, string(res.unwrap_err()), 1);
+        }
+        let cap = res.unwrap();
+        if not bool(cap["ok"]) {
+            println("error: " + string(cap["stderr"]).trim());
+            return 1;
+        }
+        print_result(as_json, cap, string(pos[2]));
+        return 0;
+    }
+    if sub == "frames" {
+        if len(pos) < 3 {
+            return emit_err(as_json, "usage: sffmpeg frames <in> <dir> [--fps 1]", 2);
+        }
+        let o = map();
+        if opts.has("fps") {
+            o.set("fps", to_float_or(string(opts["fps"]), 1.0));
+        }
+        let res = ff.extract_frames(string(pos[1]), string(pos[2]), o);
+        if res.is_err() {
+            return emit_err(as_json, string(res.unwrap_err()), 1);
+        }
+        let cap = res.unwrap();
+        print_result(as_json, cap, string(pos[2]));
+        return 0;
+    }
+    if sub == "subs" {
+        return cmd_subs(as_json, pos, opts);
+    }
+    if sub == "meta" {
+        return cmd_meta(as_json, pos, opts);
+    }
+    if sub == "devices" {
+        return cmd_devices(as_json);
+    }
+    if sub == "record" {
+        return cmd_record(as_json, pos, opts);
+    }
+    if sub == "play" {
+        if len(pos) < 2 {
+            return emit_err(as_json, "usage: sffmpeg play <file>", 2);
+        }
+        let res = ff.play(string(pos[1]), map());
+        if res.is_err() {
+            return emit_err(as_json, string(res.unwrap_err()), 1);
+        }
+        return 0;
+    }
+    if sub == "hls" or sub == "dash" or sub == "pull" or sub == "push" {
+        return cmd_stream(as_json, pos, opts, sub);
+    }
+    if sub == "batch" {
+        return cmd_batch(as_json, pos, opts);
+    }
+    if sub == "fade" {
+        if len(pos) < 3 {
+            return emit_err(as_json, "usage: sffmpeg fade <in> <out> [--in-dur S] [--out-dur S]", 2);
+        }
+        let o = map();
+        if opts.has("fade_in") {
+            o.set("fade_in", to_float_or(string(opts["fade_in"]), 1.0));
+        }
+        if opts.has("fade_out") {
+            o.set("fade_out", to_float_or(string(opts["fade_out"]), 1.0));
+        }
+        let res = ff.fade(string(pos[1]), string(pos[2]), o);
+        if res.is_err() {
+            return emit_err(as_json, string(res.unwrap_err()), 1);
+        }
+        let cap = res.unwrap();
+        if not bool(cap["ok"]) {
+            println("error: " + string(cap["stderr"]).trim());
+            return 1;
+        }
+        print_result(as_json, cap, string(pos[2]));
+        return 0;
+    }
+    if sub == "run" {
+        if len(flags) == 0 {
+            return emit_err(as_json, "usage: sffmpeg run -- <raw ffmpeg args...>", 2);
+        }
+        let res = ff.run_raw(flags);
+        if res.is_err() {
+            return emit_err(as_json, string(res.unwrap_err()), 1);
+        }
+        let cap = res.unwrap();
+        if as_json {
+            println(json_write(cap));
+            return 0;
+        }
+        let err_text = string(cap["stderr"]).trim();
+        if len(err_text) > 0 {
+            println(err_text);
+        }
+        if bool(cap["ok"]) {
+            return 0;
+        }
+        return 1;
+    }
+    if sub == "probe" {
+        if len(flags) == 0 {
+            return emit_err(as_json, "usage: sffmpeg probe -- <raw ffprobe args...>", 2);
+        }
+        let argv = list("-v", "error");
+        let i = 0;
+        while i < len(flags) {
+            argv.push(string(flags[i]));
+            i += 1;
+        }
+        let res = ff.probe_raw(argv);
+        if res.is_err() {
+            return emit_err(as_json, string(res.unwrap_err()), 1);
+        }
+        let cap = res.unwrap();
+        if as_json {
+            println(json_write(cap));
+            return 0;
+        }
+        let out_text = string(cap["stdout"]).trim();
+        if len(out_text) > 0 {
+            println(out_text);
+        }
+        if not bool(cap["ok"]) {
+            println(string(cap["stderr"]).trim());
+            return 1;
+        }
+        return 0;
+    }
+    if sub == "presets" {
+        let names = presets.preset_names();
+        println("available presets:");
+        let i = 0;
+        while i < len(names) {
+            println("  " + string(names[i]));
+            i += 1;
+        }
+        return 0;
+    }
+
+    return emit_err(as_json, "unknown command: " + sub + "  (try `sffmpeg help`)", 2);
+}

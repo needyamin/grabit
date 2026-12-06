@@ -1,0 +1,519 @@
+// filters.matrix — ffmpeg filter-graph string builders.
+//
+// Every function returns a filter string suitable for -vf / -af / inside a
+// -filter_complex graph. Chain them with join() / vf_chain() / af_chain().
+
+import "core" as core;
+
+// ---------------------------------------------------------------------------
+// composition helpers
+// ---------------------------------------------------------------------------
+
+/// Join filter fragments with commas into a single -vf/-af graph.
+public fn join(parts: list) -> string {
+    let clean = list();
+    let i = 0;
+    while i < len(parts) {
+        let p = string(parts[i]).trim();
+        if len(p) > 0 {
+            clean.push(p);
+        }
+        i += 1;
+    }
+    return clean.join(",");
+}
+
+/// Build a -vf graph from fragments.
+public fn vf_chain(parts: list) -> string {
+    return join(parts);
+}
+
+/// Build an -af graph from fragments.
+public fn af_chain(parts: list) -> string {
+    return join(parts);
+}
+
+// ---------------------------------------------------------------------------
+// video filters
+// ---------------------------------------------------------------------------
+
+/// Scale. mode: "fit" (default — keep aspect inside WxH), "fill"
+/// (cover WxH and crop the overflow), "force" (stretch).
+public fn scale(w: int, h: int, mode: string = "fit") -> string {
+    if mode == "force" {
+        return "scale=" + string(w) + ":" + string(h);
+    }
+    if mode == "fill" {
+        return "scale=" + string(w) + ":" + string(h)
+            + ":force_original_aspect_ratio=increase,crop=" + string(w) + ":" + string(h);
+    }
+    return "scale=" + string(w) + ":" + string(h) + ":force_original_aspect_ratio=decrease";
+}
+
+/// Scale to a fixed height, width auto (-2 keeps even dimensions).
+public fn scale_height(h: int) -> string {
+    return "scale=-2:" + string(h);
+}
+
+/// Scale to a fixed width, height auto.
+public fn scale_width(w: int) -> string {
+    return "scale=" + string(w) + ":-2";
+}
+
+/// Crop WxH at offset (x, y).
+public fn crop(w: int, h: int, x: int = 0, y: int = 0) -> string {
+    return "crop=" + string(w) + ":" + string(h) + ":" + string(x) + ":" + string(y);
+}
+
+/// Pad the frame to WxH at offset (x, y) with a solid color.
+public fn pad(w: int, h: int, x: int = -1, y: int = -1, color: string = "black") -> string {
+    return "pad=" + string(w) + ":" + string(h) + ":" + string(x) + ":" + string(y)
+        + ":" + string(color);
+}
+
+/// Rotate by an exact quarter turn (90, 180, 270) losslessly.
+public fn rotate(deg: int) -> string {
+    if deg == 90 {
+        return "transpose=1";
+    }
+    if deg == 270 {
+        return "transpose=2";
+    }
+    if deg == 180 {
+        return "hflip,vflip";
+    }
+    return rotate_any(float(deg));
+}
+
+/// Rotate by an arbitrary angle (degrees); corners may be cut, use pad()
+/// afterwards to keep the full frame.
+public fn rotate_any(deg: float) -> string {
+    let rad = deg * 3.141592653589793 / 180.0;
+    return "rotate=" + core.fstr(rad, 6);
+}
+
+/// Horizontal flip.
+public fn flip_h() -> string {
+    return "hflip";
+}
+
+/// Vertical flip.
+public fn flip_v() -> string {
+    return "vflip";
+}
+
+/// Mirror image (alias of flip_h).
+public fn mirror() -> string {
+    return "hflip";
+}
+
+/// Limit/change frame rate.
+public fn fps_filter(rate: float) -> string {
+    return "fps=" + core.fstr(rate, 3);
+}
+
+/// Fade in from black over `dur` seconds from the start.
+public fn fade_in(dur: float) -> string {
+    return "fade=t=in:st=0:d=" + core.fstr(dur, 2);
+}
+
+/// Fade out to black over `dur` seconds starting at `start` seconds.
+public fn fade_out(dur: float, start: float) -> string {
+    return "fade=t=out:st=" + core.fstr(start, 2) + ":d=" + core.fstr(dur, 2);
+}
+
+/// Overlay a second (overlay-indexed) input at x:y.
+public fn overlay(x: string, y: string) -> string {
+    return "overlay=" + string(x) + ":" + string(y);
+}
+
+/// Overlay position presets with a pixel margin. pos is one of:
+/// topleft, top, topright, left, center, right, bottomleft, bottom, bottomright.
+/// Returns the x:y expression for the overlay filter.
+public fn overlay_pos(pos: string, margin: int = 20) -> string {
+    let m = string(margin);
+    let p = string(pos).trim().lower();
+    if p == "topleft" or p == "top_left" {
+        return m + ":" + m;
+    }
+    if p == "top" or p == "topcenter" {
+        return "(main_w-overlay_w)/2:" + m;
+    }
+    if p == "topright" or p == "top_right" {
+        return "main_w-overlay_w-" + m + ":" + m;
+    }
+    if p == "left" {
+        return m + ":(main_h-overlay_h)/2";
+    }
+    if p == "right" {
+        return "main_w-overlay_w-" + m + ":(main_h-overlay_h)/2";
+    }
+    if p == "bottomleft" or p == "bottom_left" {
+        return m + ":main_h-overlay_h-" + m;
+    }
+    if p == "bottomright" or p == "bottom_right" {
+        return "main_w-overlay_w-" + m + ":main_h-overlay_h-" + m;
+    }
+    // default: center / bottom-center
+    if p == "bottom" or p == "bottomcenter" {
+        return "(main_w-overlay_w)/2:main_h-overlay_h-" + m;
+    }
+    return "(main_w-overlay_w)/2:(main_h-overlay_h)/2";
+}
+
+/// drawtext: text, font size, color, position (x/y expressions), box.
+/// opts keys (all optional): fontsize, fontcolor, x, y, box, boxcolor,
+/// boxborderw, fontfile, borderw, bordercolor, shadowx, shadowy, alpha.
+public fn drawtext(text: string, opts: map = null) -> string {
+    let o = opts;
+    if o == null {
+        o = map();
+    }
+    let parts = list();
+    parts.push("text=" + core.escape_drawtext(string(text)));
+    if o.has("fontsize") {
+        parts.push("fontsize=" + string(o["fontsize"]));
+    } else {
+        parts.push("fontsize=24");
+    }
+    if o.has("fontcolor") {
+        parts.push("fontcolor=" + string(o["fontcolor"]));
+    } else {
+        parts.push("fontcolor=white");
+    }
+    if o.has("x") {
+        parts.push("x=" + string(o["x"]));
+    } else {
+        parts.push("x=(w-text_w)/2");
+    }
+    if o.has("y") {
+        parts.push("y=" + string(o["y"]));
+    } else {
+        parts.push("y=h-text_h-30");
+    }
+    if o.has("fontfile") {
+        parts.push("fontfile=" + core.escape_filter_path(string(o["fontfile"])));
+    }
+    if o.has("box") {
+        parts.push("box=" + string(o["box"]));
+    }
+    if o.has("boxcolor") {
+        parts.push("boxcolor=" + string(o["boxcolor"]));
+    }
+    if o.has("boxborderw") {
+        parts.push("boxborderw=" + string(o["boxborderw"]));
+    }
+    if o.has("borderw") {
+        parts.push("borderw=" + string(o["borderw"]));
+    }
+    if o.has("bordercolor") {
+        parts.push("bordercolor=" + string(o["bordercolor"]));
+    }
+    if o.has("shadowx") {
+        parts.push("shadowx=" + string(o["shadowx"]));
+    }
+    if o.has("shadowy") {
+        parts.push("shadowy=" + string(o["shadowy"]));
+    }
+    if o.has("alpha") {
+        parts.push("alpha=" + core.fstr(float(o["alpha"]), 2));
+    }
+    return "drawtext=" + parts.join(":");
+}
+
+/// Brightness (-1..1), contrast (-1000..1000, 1 = normal), saturation
+/// (0..3, 1 = normal), gamma (0.1..10).
+public fn eq(brightness: float = 0.0, contrast: float = 1.0, saturation: float = 1.0, gamma: float = 1.0) -> string {
+    return "eq=brightness=" + core.fstr(brightness, 2)
+        + ":contrast=" + core.fstr(contrast, 2)
+        + ":saturation=" + core.fstr(saturation, 2)
+        + ":gamma=" + core.fstr(gamma, 2);
+}
+
+/// Desaturate to grayscale.
+public fn grayscale() -> string {
+    return "hue=s=0";
+}
+
+/// Sepia-tone filter.
+public fn sepia() -> string {
+    return "colorchannelmixer=.393:.769:.189:0:.349:.686:.168:0:.272:.534:.131";
+}
+
+/// Rotate hue by `deg` degrees (color shift, not geometry).
+public fn hue(deg: float) -> string {
+    return "hue=h=" + core.fstr(deg, 1);
+}
+
+/// Gaussian blur with sigma `sigma` (0.5..~20).
+public fn blur(sigma: float) -> string {
+    return "gblur=sigma=" + core.fstr(sigma, 2);
+}
+
+/// Box/face-blur style pixelation with a block size in pixels.
+public fn pixelate(block: int = 16) -> string {
+    return "scale=iw/" + string(block) + ":ih/" + string(block) + ":flags=neighbor"
+        + ",scale=iw*" + string(block) + ":ih*" + string(block) + ":flags=neighbor";
+}
+
+/// Sharpen; amount around 0.5-2.0 (negative blurs).
+public fn sharpen(amount: float = 1.0) -> string {
+    return "unsharp=5:5:" + core.fstr(amount, 2);
+}
+
+/// Denoise; level 0-10 (hqdn3d spatial+temporal).
+public fn denoise(level: float = 4.0) -> string {
+    let l = core.fstr(level, 1);
+    return "hqdn3d=" + l + ":" + l + ":" + core.fstr(level * 6.0, 1) + ":" + core.fstr(level * 6.0, 1);
+}
+
+/// Remove banding artifacts.
+public fn deband() -> string {
+    return "deband";
+}
+
+/// Deinterlace; mode "yadif" (default) or "bwdif".
+public fn deinterlace(mode: string = "yadif") -> string {
+    return string(mode) + "=deint=interlaced";
+}
+
+/// Vignette (darkened corners).
+public fn vignette() -> string {
+    return "vignette";
+}
+
+/// Change playback speed of video (0.25..4 typical). Audio speed lives in
+/// atempo_chain() — tasks.speed() combines both.
+public fn speed_video(factor: float) -> string {
+    return "setpts=" + core.fstr(1.0 / factor, 6) + "*PTS";
+}
+
+/// Reverse video (buffers everything in memory).
+public fn reverse_video() -> string {
+    return "reverse";
+}
+
+/// Trim a time range inside a filter graph, resetting timestamps.
+public fn trim_video(start: float, end: float) -> string {
+    return "trim=start=" + core.fstr(start, 3) + ":end=" + core.fstr(end, 3)
+        + ",setpts=PTS-STARTPTS";
+}
+
+/// Force output pixel format inside a graph.
+public fn format_pix(pix: string) -> string {
+    return "format=" + string(pix);
+}
+
+/// Soft slow-motion via motion interpolation (very slow, very smooth).
+public fn interpolate(fps: float = 60.0) -> string {
+    return "minterpolate=fps=" + core.fstr(fps, 3) + ":mi_mode=mci:mc_mode=aobmc:vsbmc=1";
+}
+
+/// HDR (PQ/HLG) to SDR (BT.709) tone mapping chain.
+public fn hdr_to_sdr() -> string {
+    return "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p";
+}
+
+/// Tile N input frames into a cols x rows contact sheet.
+public fn tile(cols: int, rows: int) -> string {
+    return "tile=" + string(cols) + "x" + string(rows);
+}
+
+/// Zoompan for slideshow-style Ken Burns pans over still images.
+/// dur_frames = frames per image; size = output WxH.
+public fn zoompan(dur_frames: int, w: int, h: int, rate: float = 25.0) -> string {
+    return "zoompan=z='min(zoom+0.0015,1.5)':d=" + string(dur_frames)
+        + ":s=" + string(w) + "x" + string(h) + ":fps=" + core.fstr(rate, 2);
+}
+
+/// Audio waveform image renderer (for -filter_complex with an image output).
+public fn waveform_pic(w: int, h: int, color: string = "cyan") -> string {
+    return "showwavespic=s=" + string(w) + "x" + string(h) + ":colors=" + string(color);
+}
+
+/// Audio spectrogram image renderer.
+public fn spectrogram_pic(w: int, h: int) -> string {
+    return "showspectrumpic=s=" + string(w) + "x" + string(h);
+}
+
+// ---------------------------------------------------------------------------
+// audio filters
+// ---------------------------------------------------------------------------
+
+/// Adjust volume by decibels (-30..30 typical).
+public fn volume_filter(db: float) -> string {
+    return "volume=" + core.fstr(db, 2) + "dB";
+}
+
+/// EBU R128 loudness normalization (broadcast target).
+public fn loudnorm() -> string {
+    return "loudnorm=I=-16:TP=-1.5:LRA=11";
+}
+
+/// Audio fade in.
+public fn afade_in(dur: float) -> string {
+    return "afade=t=in:st=0:d=" + core.fstr(dur, 2);
+}
+
+/// Audio fade out starting at `start` seconds.
+public fn afade_out(dur: float, start: float) -> string {
+    return "afade=t=out:st=" + core.fstr(start, 2) + ":d=" + core.fstr(dur, 2);
+}
+
+/// atempo chain supporting arbitrary factors (native range is 0.5-100).
+public fn atempo_chain(factor: float) -> string {
+    if factor <= 0.0 {
+        return "atempo=1.0";
+    }
+    let parts = list();
+    let f = factor;
+    while f > 100.0 {
+        parts.push("atempo=100.0");
+        f = f / 100.0;
+    }
+    while f < 0.5 {
+        parts.push("atempo=0.5");
+        f = f / 0.5;
+    }
+    parts.push("atempo=" + core.fstr(f, 4));
+    return join(parts);
+}
+
+/// Pitch shift in semitones at a given base sample rate (preserves duration
+/// by resampling back).
+public fn pitch_shift(sr: int, semitones: float) -> string {
+    let factor = pow(2.0, semitones / 12.0);
+    let new_sr = int(round(float(sr) * factor));
+    return "asetrate=" + string(new_sr) + ",aresample=" + string(sr);
+}
+
+/// Bass gain in dB (-20..20).
+public fn bass(gain: float) -> string {
+    return "bass=g=" + core.fstr(gain, 2);
+}
+
+/// Treble gain in dB (-20..20).
+public fn treble(gain: float) -> string {
+    return "treble=g=" + core.fstr(gain, 2);
+}
+
+/// Parametric EQ band: center frequency, gain dB, quality.
+public fn eq_band(freq: int, gain: float, q: float = 1.0) -> string {
+    return "equalizer=f=" + string(freq) + ":width_type=q:w=" + core.fstr(q, 2)
+        + ":g=" + core.fstr(gain, 2);
+}
+
+/// High-pass filter (cut below `freq` Hz) — removes rumble/hum.
+public fn highpass(freq: int = 80) -> string {
+    return "highpass=f=" + string(freq);
+}
+
+/// Low-pass filter (cut above `freq` Hz) — removes hiss.
+public fn lowpass(freq: int = 12000) -> string {
+    return "lowpass=f=" + string(freq);
+}
+
+/// Echo with gain-in, gain-out and delay/decay lists ("0.8:0.9:500|700:0.3|0.2").
+public fn echo(spec: string) -> string {
+    return "aecho=" + string(spec);
+}
+
+/// Simple plate-style reverb.
+public fn reverb() -> string {
+    return "aecho=0.8:0.88:60|90|120:0.4|0.3|0.2";
+}
+
+/// Downmix stereo to mono.
+public fn stereo_to_mono() -> string {
+    return "pan=mono|c0=0.5*c0+0.5*c1";
+}
+
+/// Upmix mono to stereo.
+public fn mono_to_stereo() -> string {
+    return "pan=stereo|c0=c0|c1=c0";
+}
+
+/// Resample audio (same as -ar but inside a graph).
+public fn resample(hz: int) -> string {
+    return "aresample=" + string(hz);
+}
+
+/// Strip leading silence (threshold adjustable).
+public fn silence_remove(threshold_db: float = -50.0) -> string {
+    return "silenceremove=start_periods=1:start_threshold=" + core.fstr(threshold_db, 0)
+        + "dB:start_silence=0.1";
+}
+
+/// Audio trim inside a graph, resetting timestamps.
+public fn trim_audio(start: float, end: float) -> string {
+    return "atrim=start=" + core.fstr(start, 3) + ":end=" + core.fstr(end, 3)
+        + ",asetpts=PTS-STARTPTS";
+}
+
+// ---------------------------------------------------------------------------
+// -filter_complex fragments (reference inputs by index with [N:v])
+// ---------------------------------------------------------------------------
+
+/// Scale an overlay input to a target width and label it.
+/// Returns "[<idx>:v]scale=<w>:-2[<label>]".
+public fn overlay_scaled(idx: int, width: int, label: string) -> string {
+    return "[" + string(idx) + ":v]scale=" + string(width) + ":-2[" + string(label) + "]";
+}
+
+/// Composite two labeled streams with a position preset:
+/// "[a][b]overlay=<pos>".
+public fn overlay_labeled(a: string, b: string, pos: string) -> string {
+    return "[" + string(a) + "][" + string(b) + "]overlay=" + string(pos);
+}
+
+/// Picture-in-picture: scale input `pip_idx` to `width` px and overlay it on
+/// input 0 at `pos` with `margin` px. Returns a full -filter_complex graph.
+public fn pip(main_idx: int, pip_idx: int, width: int, pos: string, margin: int = 20) -> string {
+    let wm = "[pip" + string(pip_idx) + "]";
+    let chain = overlay_scaled(pip_idx, width, "pip" + string(pip_idx));
+    return chain + ";" + overlay_labeled(string(main_idx) + ":v", wm, overlay_pos(pos, margin));
+}
+
+/// Side-by-side two inputs (equal height, hstack).
+public fn side_by_side(a_idx: int, b_idx: int) -> string {
+    return "[" + string(a_idx) + ":v]scale=-2:720[a];["
+        + string(b_idx) + ":v]scale=-2:720[b];[a][b]hstack=inputs=2";
+}
+
+/// Vertical stack of two inputs (equal width).
+public fn stack_vertical(a_idx: int, b_idx: int) -> string {
+    return "[" + string(a_idx) + ":v]scale=1280:-2[a];["
+        + string(b_idx) + ":v]scale=1280:-2[b];[a][b]vstack=inputs=2";
+}
+
+/// Crossfade between two video inputs: transition (fade, wipeleft,
+/// slideup, circleopen, ...), overlap duration, offset = len(a) - dur.
+public fn xfade(transition: string, dur: float, offset: float) -> string {
+    return "[0:v][1:v]xfade=transition=" + string(transition) + ":duration="
+        + core.fstr(dur, 2) + ":offset=" + core.fstr(offset, 2);
+}
+
+/// Crossfade between two audio inputs.
+public fn acrossfade(dur: float) -> string {
+    return "[0:a][1:a]acrossfade=d=" + core.fstr(dur, 2);
+}
+
+/// Boomerang graph: plays forward then reversed.
+public fn boomerang_graph() -> string {
+    return "[0:v]split[a][b];[b]reverse[r];[a][r]concat=n=2:v=1:a=0";
+}
+
+/// Mix two audio inputs (amix) with per-input volumes.
+public fn amix_graph(vol_a: float, vol_b: float, dur_mode: string = "longest") -> string {
+    return "[0:a]volume=" + core.fstr(vol_a, 2) + "[a];[1:a]volume=" + core.fstr(vol_b, 2)
+        + "[b];[a][b]amix=inputs=2:duration=" + string(dur_mode);
+}
+
+/// Burn subtitles onto video inside a complex graph.
+public fn subtitles_complex(sub_path: string, style: string) -> string {
+    let base = "subtitles=" + core.escape_filter_path(sub_path);
+    if len(string(style).trim()) > 0 {
+        base = base + ":force_style='" + string(style) + "'";
+    }
+    return "[0:v]" + base + "[v]";
+}

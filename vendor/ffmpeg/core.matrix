@@ -1,0 +1,593 @@
+// core.matrix — FFmpeg binary discovery, execution engine and shared helpers.
+//
+// Every module in this package funnels process execution through here so that
+// binary resolution (env overrides -> PATH -> where/which) and result shapes
+// stay consistent everywhere.
+
+// ---------------------------------------------------------------------------
+// OS detection
+// ---------------------------------------------------------------------------
+
+/// Detect the host OS: "windows", "macos" or "linux".
+public fn detect_os() -> string {
+    let win = env("OS");
+    if win.is_some() {
+        let w = string(win.unwrap()).lower();
+        if w.contains("windows") {
+            return "windows";
+        }
+    }
+    let uname = exec_capture("uname", list("-s"), null);
+    if uname.is_ok() {
+        let cap = uname.unwrap();
+        if int(cap["code"]) == 0 {
+            let u = string(cap["stdout"]).trim().lower();
+            if u.contains("darwin") {
+                return "macos";
+            }
+        }
+    }
+    return "linux";
+}
+
+public fn is_windows() -> bool {
+    return detect_os() == "windows";
+}
+
+public fn is_macos() -> bool {
+    return detect_os() == "macos";
+}
+
+public fn is_linux() -> bool {
+    return detect_os() == "linux";
+}
+
+/// Platform-appropriate discard target for `-f null` runs.
+public fn null_output() -> string {
+    if is_windows() {
+        return "NUL";
+    }
+    return "/dev/null";
+}
+
+// ---------------------------------------------------------------------------
+// Binary discovery
+// ---------------------------------------------------------------------------
+
+fn env_path(name: string) -> string {
+    let v = env(name);
+    if v.is_some() {
+        let p = string(v.unwrap()).trim();
+        if len(p) > 0 {
+            return p;
+        }
+    }
+    return "";
+}
+
+fn which_lookup(bin_name: string) -> string {
+    let lookup = "which";
+    if is_windows() {
+        lookup = "where";
+    }
+    let res = exec_capture(lookup, list(bin_name), null);
+    if res.is_err() {
+        return "";
+    }
+    let cap = res.unwrap();
+    if int(cap["code"]) != 0 {
+        return "";
+    }
+    let lines = string(cap["stdout"]).trim().split("\n");
+    if len(lines) == 0 {
+        return "";
+    }
+    let p = string(lines[0]).trim();
+    if len(p) > 0 {
+        return p;
+    }
+    return "";
+}
+
+fn probe_binary(bin_name: string) -> bool {
+    let res = exec_capture(bin_name, list("-version"), null);
+    if res.is_err() {
+        return false;
+    }
+    let cap = res.unwrap();
+    return int(cap["code"]) == 0;
+}
+
+/// Resolve an FFmpeg tool binary by kind: "ffmpeg", "ffprobe" or "ffplay".
+///
+/// Resolution order:
+///   1. SPID3R_FFMPEG / SPID3R_FFPROBE / SPID3R_FFPLAY (also settable at
+///      runtime via `use_binary`)
+///   2. FFMPEG_PATH / FFPROBE_PATH / FFPLAY_PATH
+///   3. bare name on PATH (verified with `-version`)
+///   4. `where` (Windows) / `which` (Unix) lookup
+///
+/// Returns "" when no usable binary was found.
+public fn resolve_binary(kind: string) -> string {
+    let upper = kind.upper();
+    let p = env_path("SPID3R_" + upper);
+    if len(p) > 0 {
+        return p;
+    }
+    p = env_path(upper + "_PATH");
+    if len(p) > 0 {
+        return p;
+    }
+    if probe_binary(kind) {
+        return kind;
+    }
+    let w = which_lookup(kind);
+    if len(w) > 0 {
+        return w;
+    }
+    return "";
+}
+
+/// Pin a specific binary path for `kind` ("ffmpeg"/"ffprobe"/"ffplay") for
+/// the remainder of this process. Returns true when the override was stored.
+public fn use_binary(kind: string, path: string) -> bool {
+    try {
+        env_set("SPID3R_" + kind.upper(), path);
+        return true;
+    } catch (_e) {
+        return false;
+    }
+}
+
+/// First line of `<binary> -version` ("" when unavailable).
+public fn version_of(bin_path: string) -> string {
+    let res = exec_capture(bin_path, list("-version"), null);
+    if res.is_err() {
+        return "";
+    }
+    let cap = res.unwrap();
+    if int(cap["code"]) != 0 {
+        return "";
+    }
+    let lines = string(cap["stdout"]).trim().split("\n");
+    if len(lines) == 0 {
+        return "";
+    }
+    return string(lines[0]).trim();
+}
+
+/// Verify that the FFmpeg toolset is usable. Returns a map with the resolved
+/// binary paths and version, or an error describing what is missing.
+public fn check_available() {
+    let ff = resolve_binary("ffmpeg");
+    if len(ff) == 0 {
+        return err("ffmpeg binary not found. Install FFmpeg and add it to PATH, set FFMPEG_PATH, or call use_binary(\"ffmpeg\", path).");
+    }
+    let fp = resolve_binary("ffprobe");
+    let fplay = resolve_binary("ffplay");
+    return ok(map(
+        "ffmpeg", ff,
+        "ffprobe", fp,
+        "ffplay", fplay,
+        "version", version_of(ff),
+        "os", detect_os()
+    ));
+}
+
+// ---------------------------------------------------------------------------
+// Execution engine
+// ---------------------------------------------------------------------------
+
+/// Human-readable, shell-quoted rendering of a command.
+public fn display_command(bin_path: string, argv: list) -> string {
+    let out = bin_path;
+    let i = 0;
+    while i < len(argv) {
+        let a = string(argv[i]);
+        if a.contains(" ") or a.contains("\"") {
+            out = out + " \"" + a.replace("\"", "\\\"") + "\"";
+        } else {
+            out = out + " " + a;
+        }
+        i += 1;
+    }
+    return out;
+}
+
+/// Run ffmpeg with raw arguments, no flags injected. This is the full
+/// passthrough path: anything ffmpeg supports can be executed exactly as
+/// documented by ffmpeg itself.
+///
+/// Returns ok(map): ok, code, stdout, stderr, duration_ms, command, bin, args.
+public fn run_raw(argv: list) {
+    let bin_path = resolve_binary("ffmpeg");
+    if len(bin_path) == 0 {
+        return err("ffmpeg binary not found (set FFMPEG_PATH, use use_binary(\"ffmpeg\", path), or add ffmpeg to PATH)");
+    }
+    let t0 = now_ms();
+    let res = exec_capture(bin_path, argv, null);
+    let ms = now_ms() - t0;
+    if res.is_err() {
+        return err("failed to execute ffmpeg: " + string(res.unwrap_err()));
+    }
+    let cap = res.unwrap();
+    let code = int(cap["code"]);
+    return ok(map(
+        "ok", code == 0,
+        "code", code,
+        "stdout", string(cap["stdout"]),
+        "stderr", string(cap["stderr"]),
+        "duration_ms", ms,
+        "command", display_command(bin_path, argv),
+        "bin", bin_path,
+        "args", argv,
+        "progress", parse_progress(string(cap["stdout"]))
+    ));
+}
+
+/// True only when the key exists and its value is not null.
+public fn opt_has(opts: map, key: string) -> bool {
+    if not opts.has(key) {
+        return false;
+    }
+    return opts[key] != null;
+}
+
+/// Option lookup helpers for opts maps (missing keys fall back cleanly).
+public fn opt_bool(opts: map, key: string, fallback: bool) -> bool {
+    if opt_has(opts, key) {
+        return bool(opts[key]);
+    }
+    return fallback;
+}
+
+public fn opt_str(opts: map, key: string, fallback: string) -> string {
+    if opt_has(opts, key) {
+        let s = string(opts[key]).trim();
+        if len(s) > 0 {
+            return s;
+        }
+    }
+    return fallback;
+}
+
+public fn opt_int(opts: map, key: string, fallback: int) -> int {
+    if opt_has(opts, key) {
+        try {
+            return int(opts[key]);
+        } catch (_e) {
+            return fallback;
+        }
+    }
+    return fallback;
+}
+
+public fn opt_float(opts: map, key: string, fallback: float) -> float {
+    if opt_has(opts, key) {
+        try {
+            return float(opts[key]);
+        } catch (_e) {
+            return fallback;
+        }
+    }
+    return fallback;
+}
+
+public fn opt_list(opts: map, key: string) -> list {
+    let out = list();
+    if opt_has(opts, key) {
+        let xs = opts[key];
+        let i = 0;
+        while i < len(xs) {
+            out.push(string(xs[i]));
+            i += 1;
+        }
+    }
+    return out;
+}
+
+/// Managed ffmpeg run. Flags injected before the user arguments keep output
+/// small and machine-parseable:
+///   -hide_banner -nostdin -loglevel <lvl> -nostats -progress pipe:1 [-y]
+///
+/// opts (all optional):
+///   overwrite  bool    pass -y (default true)
+///   progress   bool    emit machine progress on stdout (default true)
+///   loglevel   string  ffmpeg log level (default "error")
+///   spawn      bool    run detached via spawn_process (returns exit code)
+///   hidden     bool    hide the console window on Windows (spawn mode)
+///   stdin      string  text piped to the child's stdin
+///
+/// Returns the same map shape as run_raw (plus "command").
+public fn run(argv: list, opts: map) {
+    let bin_path = resolve_binary("ffmpeg");
+    if len(bin_path) == 0 {
+        return err("ffmpeg binary not found (set FFMPEG_PATH, use use_binary(\"ffmpeg\", path), or add ffmpeg to PATH)");
+    }
+    let overwrite = opt_bool(opts, "overwrite", true);
+    let progress_on = opt_bool(opts, "progress", true);
+    let loglevel = opt_str(opts, "loglevel", "error");
+    let spawn_mode = opt_bool(opts, "spawn", false);
+
+    let full = list("-hide_banner", "-nostdin", "-loglevel", loglevel, "-nostats");
+    if overwrite {
+        full.push("-y");
+    }
+    if progress_on {
+        full.push("-progress");
+        full.push("pipe:1");
+    }
+    let i = 0;
+    while i < len(argv) {
+        full.push(string(argv[i]));
+        i += 1;
+    }
+
+    if spawn_mode {
+        let spawn_opts = map();
+        if opt_bool(opts, "hidden", false) {
+            spawn_opts.set("hidden", true);
+        }
+        let res = spawn_process(bin_path, full, spawn_opts);
+        if res.is_err() {
+            return err("failed to spawn ffmpeg: " + string(res.unwrap_err()));
+        }
+        let code = int(res.unwrap());
+        return ok(map(
+            "ok", code == 0,
+            "code", code,
+            "stdout", "",
+            "stderr", "",
+            "duration_ms", 0,
+            "command", display_command(bin_path, full),
+            "bin", bin_path,
+            "args", full,
+            "spawned", true
+        ));
+    }
+
+    let stdin_text = null;
+    if opts.has("stdin") {
+        stdin_text = string(opts["stdin"]);
+    }
+    let t0 = now_ms();
+    let res2 = exec_capture(bin_path, full, stdin_text);
+    let ms = now_ms() - t0;
+    if res2.is_err() {
+        return err("failed to execute ffmpeg: " + string(res2.unwrap_err()));
+    }
+    let cap = res2.unwrap();
+    let code = int(cap["code"]);
+    return ok(map(
+        "ok", code == 0,
+        "code", code,
+        "stdout", string(cap["stdout"]),
+        "stderr", string(cap["stderr"]),
+        "duration_ms", ms,
+        "command", display_command(bin_path, full),
+        "bin", bin_path,
+        "args", full,
+        "progress", parse_progress(string(cap["stdout"]))
+    ));
+}
+
+// ---------------------------------------------------------------------------
+// Progress stream parsing (-progress pipe:1 key=value blocks)
+// ---------------------------------------------------------------------------
+
+/// Parse ffmpeg's `-progress` key=value output into a map (last value wins).
+public fn parse_progress(text: string) -> map {
+    let out = map();
+    let lines = text.split("\n");
+    let i = 0;
+    while i < len(lines) {
+        let line = string(lines[i]).trim();
+        if line.contains("=") {
+            let parts = line.split("=");
+            if len(parts) >= 2 {
+                out.set(string(parts[0]).trim(), string(parts[1]).trim());
+            }
+        }
+        i += 1;
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// Shared value helpers
+// ---------------------------------------------------------------------------
+
+/// Best-effort string -> float (0.0 on failure).
+public fn to_f(v) -> float {
+    let s = string(v).trim();
+    if len(s) == 0 or s == "N/A" or s == "n/a" {
+        return 0.0;
+    }
+    try {
+        return float(s);
+    } catch (_e) {
+        return 0.0;
+    }
+}
+
+/// Best-effort string -> int (0 on failure).
+public fn to_i(v) -> int {
+    let s = string(v).trim();
+    if len(s) == 0 or s == "N/A" or s == "n/a" {
+        return 0;
+    }
+    try {
+        return int(s);
+    } catch (_e) {
+        return 0;
+    }
+}
+
+/// Format a float with `places` decimals, trimming trailing zeros.
+public fn fstr(v: float, places: int = 3) -> string {
+    let p = int(pow(10.0, float(places)));
+    let scaled = int(round(v * float(p)));
+    let neg = false;
+    if scaled < 0 {
+        neg = true;
+        scaled = 0 - scaled;
+    }
+    let whole = int(scaled / p);
+    let frac = scaled - whole * p;
+    let out = string(whole) + "." + string(frac).pad_left(places, "0");
+    while out.ends_with("0") and out.contains(".") {
+        out = out.slice(0, len(out) - 1);
+    }
+    if out.ends_with(".") {
+        out = out.slice(0, len(out) - 1);
+    }
+    if neg {
+        out = "-" + out;
+    }
+    return out;
+}
+
+/// Format seconds as HH:MM:SS.mmm ("N/A" for negative values).
+public fn tstr(sec: float) -> string {
+    if sec < 0.0 {
+        return "N/A";
+    }
+    let total_ms = int(round(sec * 1000.0));
+    let h = int(total_ms / 3600000);
+    let m = int((total_ms - h * 3600000) / 60000);
+    let s = int((total_ms - h * 3600000 - m * 60000) / 1000);
+    let ms = total_ms - h * 3600000 - m * 60000 - s * 1000;
+    return string(h).pad_left(2, "0") + ":" + string(m).pad_left(2, "0") + ":"
+        + string(s).pad_left(2, "0") + "." + string(ms).pad_left(3, "0");
+}
+
+/// Parse "ss", "mm:ss", "hh:mm:ss[.ms]" (or a bare number) into seconds.
+public fn parse_time(s: string) {
+    let t = string(s).trim();
+    if len(t) == 0 {
+        return err("empty time value");
+    }
+    let neg = false;
+    if t.starts_with("-") {
+        neg = true;
+        t = t.slice(1, len(t));
+    }
+    let parts = t.split(":");
+    let secs = 0.0;
+    let i = 0;
+    while i < len(parts) {
+        let p = string(parts[i]).trim();
+        if len(p) == 0 {
+            return err("invalid time value: " + string(s));
+        }
+        let f = 0.0;
+        try {
+            f = float(p);
+        } catch (_e) {
+            return err("invalid time value: " + string(s));
+        }
+        secs = secs * 60.0 + f;
+        i += 1;
+    }
+    if neg {
+        secs = 0.0 - secs;
+    }
+    return ok(secs);
+}
+
+/// Percentage of `done` relative to `total` (0..100; -1 when unknown).
+public fn percent(done: float, total: float) -> int {
+    if total <= 0.0 {
+        return -1;
+    }
+    let p = int(round(done * 100.0 / total));
+    if p < 0 {
+        return 0;
+    }
+    if p > 100 {
+        return 100;
+    }
+    return p;
+}
+
+/// Parse ffmpeg rate strings like "1.05x" or "12/7" into a float.
+public fn parse_rate(s: string) -> float {
+    let t = string(s).trim().lower().replace("x", "");
+    let parts = t.split("/");
+    if len(parts) == 2 {
+        let num = to_f(parts[0]);
+        let den = to_f(parts[1]);
+        if den != 0.0 {
+            return num / den;
+        }
+        return 0.0;
+    }
+    try {
+        return float(t);
+    } catch (_e) {
+        return 0.0;
+    }
+}
+
+/// Parse "num/den" frame-rate fractions ("30000/1001") into a float.
+public fn parse_fraction(s: string) -> float {
+    let t = string(s).trim();
+    if len(t) == 0 or t == "N/A" or t == "0/0" {
+        return 0.0;
+    }
+    return parse_rate(t);
+}
+
+/// Escape a path for embedding inside an ffmpeg filter argument
+/// (e.g. the `subtitles=` or `overlay=` filename parameter).
+public fn escape_filter_path(p: string) -> string {
+    let s = string(p).replace("\\", "/");
+    s = s.replace("'", "\\'");
+    s = s.replace(":", "\\:");
+    return "'" + s + "'";
+}
+
+/// Escape free text for the drawtext filter's `text=` parameter.
+public fn escape_drawtext(t: string) -> string {
+    let s = string(t).replace("\\", "\\\\");
+    s = s.replace("'", "\\'");
+    s = s.replace(":", "\\:");
+    s = s.replace("%", "\\%");
+    s = s.replace(",", "\\,");
+    s = s.replace("[", "\\[");
+    s = s.replace("]", "\\]");
+    return s;
+}
+
+/// Copy of a list of strings (defensive, normalizes element types).
+public fn str_list(xs: list) -> list {
+    let out = list();
+    let i = 0;
+    while i < len(xs) {
+        out.push(string(xs[i]));
+        i += 1;
+    }
+    return out;
+}
+
+/// Lowercase extension of a path without the leading dot ("mp4").
+public fn ext_of(p: string) -> string {
+    return path_ext(p).lower();
+}
+
+/// Strip the extension from a path ("a/b/c.mp4" -> "a/b/c").
+public fn strip_ext(p: string) -> string {
+    let base = basename(p);
+    let dir = dirname(p);
+    let i = len(base) - 1;
+    while i >= 0 {
+        if base.slice(i, i + 1) == "." {
+            if len(dir) > 0 and dir != "." {
+                return path_join(dir, base.slice(0, i));
+            }
+            return base.slice(0, i);
+        }
+        i -= 1;
+    }
+    return p;
+}

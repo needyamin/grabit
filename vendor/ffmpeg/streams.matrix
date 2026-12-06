@@ -1,0 +1,230 @@
+// streams.matrix — Network streaming: RTMP/RTSP/SRT/UDP push & pull,
+// HLS/DASH packaging, live recording.
+
+import "core" as core;
+import "builder" as builder;
+import "progress" as progress;
+
+fn finish_stream(cap: map, target: string) {
+    let out = map(
+        "output", target,
+        "ok", bool(cap["ok"]),
+        "code", int(cap["code"]),
+        "stderr", string(cap["stderr"]),
+        "command", string(cap["command"]),
+        "duration_ms", int(cap["duration_ms"])
+    );
+    return ok(out);
+}
+
+/// Push any input (file or URL) to an RTMP endpoint (YouTube, Twitch,
+/// nginx-rtmp...). opts: video_codec ("libx264"), preset ("veryfast"),
+/// video_bitrate ("4500k"), audio_codec ("aac"), audio_bitrate ("128k"),
+/// fps (30), maxrate/bufsize, copy (bool: stream-copy instead of encode).
+public fn push_rtmp(in_path: string, url: string, opts: map) {
+    let c = builder.cmd();
+    if core.opt_bool(opts, "copy", false) {
+        c.input(in_path);
+        c.copy();
+    } else {
+        c.input_re();
+        c.input(in_path);
+        c.video_codec(core.opt_str(opts, "video_codec", "libx264"));
+        c.preset(core.opt_str(opts, "preset", "veryfast"));
+        c.bitrate(core.opt_str(opts, "video_bitrate", "4500k"));
+        if opts.has("maxrate") {
+            c.raw_argv(list("-maxrate", string(opts["maxrate"]), "-bufsize",
+                core.opt_str(opts, "bufsize", "9000k")));
+        }
+        c.audio_codec(core.opt_str(opts, "audio_codec", "aac"));
+        c.audio_bitrate(core.opt_str(opts, "audio_bitrate", "128k"));
+        c.sample_rate(core.opt_int(opts, "sample_rate", 44100));
+        let fps_v = core.opt_float(opts, "fps", 30.0);
+        if fps_v > 0.0 {
+            c.fps(fps_v);
+        }
+        c.pix_fmt("yuv420p");
+        c.format("flv");
+    }
+    c.output(url);
+    let argv = c.build();
+    let res = progress.run_tracked(argv, 0.0);
+    if res.is_err() {
+        return res;
+    }
+    return finish_stream(res.unwrap(), url);
+}
+
+/// Generic push to any streaming URL with an explicit muxer
+/// (mpegts for SRT/UDP, flv for RTMP, ...).
+public fn push_stream(in_path: string, url: string, muxer: string, opts: map) {
+    let c = builder.cmd();
+    c.input_re();
+    c.input(in_path);
+    if core.opt_bool(opts, "copy", false) {
+        c.copy();
+    } else {
+        c.video_codec(core.opt_str(opts, "video_codec", "libx264"));
+        c.preset(core.opt_str(opts, "preset", "veryfast"));
+        c.bitrate(core.opt_str(opts, "video_bitrate", "4500k"));
+        c.audio_codec(core.opt_str(opts, "audio_codec", "aac"));
+        c.audio_bitrate(core.opt_str(opts, "audio_bitrate", "128k"));
+    }
+    c.format(muxer);
+    c.output(url);
+    let argv = c.build();
+    let res = progress.run_tracked(argv, 0.0);
+    if res.is_err() {
+        return res;
+    }
+    return finish_stream(res.unwrap(), url);
+}
+
+/// Pull/copy a network stream (HLS, RTSP, HTTP...) into a local file.
+/// opts: copy (default true), stop_after (seconds, 0 = until stream ends).
+public fn pull_stream(url: string, out_path: string, opts: map) {
+    let c = builder.cmd();
+    c.raw_argv(list("-rw_timeout", string(core.opt_int(opts, "rw_timeout_ms", 15000000))));
+    let stop = core.opt_float(opts, "stop_after", 0.0);
+    if stop > 0.0 {
+        c.duration(core.fstr(stop, 3));
+    }
+    c.input(url);
+    if core.opt_bool(opts, "copy", true) {
+        c.copy();
+    } else {
+        c.video_codec(core.opt_str(opts, "video_codec", "libx264"));
+        c.audio_codec(core.opt_str(opts, "audio_codec", "aac"));
+    }
+    c.output(out_path);
+    let argv = c.build();
+    let res = progress.run_tracked(argv, 0.0);
+    if res.is_err() {
+        return res;
+    }
+    return finish_stream(res.unwrap(), out_path);
+}
+
+/// Download an HLS playlist (m3u8) / DASH manifest into an mp4.
+public fn m3u8_to_mp4(url: string, out_path: string, opts: map) {
+    let o = opts;
+    if not o.has("copy") {
+        o.set("copy", false);
+    }
+    return pull_stream(url, out_path, o);
+}
+
+/// Record N seconds from a live URL (surveillance clipper).
+public fn record_segment(url: string, seconds: float, out_path: string, opts: map) {
+    let o = opts;
+    o.set("stop_after", seconds);
+    return pull_stream(url, out_path, o);
+}
+
+/// Package a video as HLS (m3u8 + segments) into out_dir.
+/// opts: segment_time (default 6), playlist ("playlist.m3u8"), hls_list_size
+/// (0 = keep all), copy (bool), vcodec/acodec overrides.
+public fn hls_pack(in_path: string, out_dir: string, opts: map) {
+    if not is_dir(out_dir) {
+        let created = dir_create(out_dir);
+        if created.is_err() {
+            return err("cannot create output directory: " + out_dir);
+        }
+    }
+    let playlist = core.opt_str(opts, "playlist", "playlist.m3u8");
+    let seg_time = core.opt_float(opts, "segment_time", 6.0);
+    let list_size = core.opt_int(opts, "hls_list_size", 0);
+    let seg_pattern = path_join(out_dir, "seg_%05d.ts");
+    let c = builder.cmd();
+    c.input(in_path);
+    if core.opt_bool(opts, "copy", false) {
+        c.copy();
+    } else {
+        c.video_codec(core.opt_str(opts, "video_codec", "libx264"));
+        c.preset(core.opt_str(opts, "preset", "veryfast"));
+        c.audio_codec(core.opt_str(opts, "audio_codec", "aac"));
+        c.audio_bitrate(core.opt_str(opts, "audio_bitrate", "128k"));
+        c.pix_fmt("yuv420p");
+    }
+    c.raw_argv(list("-hls_time", core.fstr(seg_time, 2)));
+    c.raw_argv(list("-hls_list_size", string(list_size)));
+    c.raw_argv(list("-hls_segment_filename", seg_pattern));
+    c.format("hls");
+    c.output(path_join(out_dir, playlist));
+    let argv = c.build();
+    let res = progress.run_tracked(argv, progress.duration_for_tracking(in_path));
+    if res.is_err() {
+        return res;
+    }
+    let cap = res.unwrap();
+    let r = finish_stream(cap, path_join(out_dir, playlist));
+    if r.is_ok() {
+        r.unwrap().set("segments_dir", out_dir);
+    }
+    return r;
+}
+
+/// Package a video as MPEG-DASH (manifest.mpd + segments) into out_dir.
+public fn dash_pack(in_path: string, out_dir: string, opts: map) {
+    if not is_dir(out_dir) {
+        let created = dir_create(out_dir);
+        if created.is_err() {
+            return err("cannot create output directory: " + out_dir);
+        }
+    }
+    let manifest = core.opt_str(opts, "manifest", "manifest.mpd");
+    let seg_pattern = path_join(out_dir, "chunk_$Number%05d.m4s");
+    let c = builder.cmd();
+    c.input(in_path);
+    c.video_codec(core.opt_str(opts, "video_codec", "libx264"));
+    c.preset(core.opt_str(opts, "preset", "veryfast"));
+    c.audio_codec(core.opt_str(opts, "audio_codec", "aac"));
+    c.raw_argv(list("-use_template", "1", "-use_timeline", "1"));
+    c.raw_argv(list("-init_seg_name", path_join(out_dir, "init_$RepresentationID$.m4s")));
+    c.raw_argv(list("-media_seg_name", seg_pattern));
+    c.format("dash");
+    c.output(path_join(out_dir, manifest));
+    let argv = c.build();
+    let res = progress.run_tracked(argv, progress.duration_for_tracking(in_path));
+    if res.is_err() {
+        return res;
+    }
+    let cap = res.unwrap();
+    let r = finish_stream(cap, path_join(out_dir, manifest));
+    if r.is_ok() {
+        r.unwrap().set("segments_dir", out_dir);
+    }
+    return r;
+}
+
+/// Push a file to an SRT endpoint (mpegts over SRT).
+public fn push_srt(in_path: string, url: string, opts: map) {
+    return push_stream(in_path, url, "mpegts", opts);
+}
+
+/// Pull from an SRT endpoint into a local file.
+public fn pull_srt(url: string, out_path: string, opts: map) {
+    return pull_stream(url, out_path, opts);
+}
+
+/// Send an MPEG-TS stream over UDP (LAN multicast/unicast).
+public fn push_udp(in_path: string, addr: string, opts: map) {
+    return push_stream(in_path, addr, "mpegts", opts);
+}
+
+/// Receive a UDP MPEG-TS stream into a file.
+public fn pull_udp(addr: string, out_path: string, opts: map) {
+    return pull_stream(addr, out_path, opts);
+}
+
+/// YouTube Live push (RTMP ingest URL + stream key).
+public fn youtube_live(in_path: string, ingest_url: string, key: string, opts: map) {
+    let url = ingest_url.trim() + "/" + key.trim();
+    return push_rtmp(in_path, url, opts);
+}
+
+/// Twitch push (RTMP ingest with key).
+public fn twitch_live(in_path: string, key: string, opts: map) {
+    let url = "rtmp://live.twitch.tv/app/" + key.trim();
+    return push_rtmp(in_path, url, opts);
+}

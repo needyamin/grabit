@@ -1,0 +1,614 @@
+// builder.matrix — Fluent, full-surface command builder for ffmpeg.
+//
+// FfmpegCmd mirrors ffmpeg's argument model:
+//   * options given before `input(path)` are applied to that input
+//     (so `-ss` before `-i` is a fast seek);
+//   * options given before `output(path)` are applied to that output;
+//   * global options (-y, -loglevel, -filter_complex, ...) are emitted first.
+//
+// Every mutator returns `self`, so calls chain:
+//   let c = ff.cmd().input("in.avi").video_codec("libx264").crf(22)
+//                  .output("out.mp4");
+//   let res = c.run();
+//
+// The `raw` / `raw_argv` escape hatches accept any flag verbatim — including
+// flags this builder does not know about yet — so the builder can express
+// everything ffmpeg can do, forever.
+
+import "core" as core;
+
+public class FfmpegCmd {
+    let argv: list;      // completed file arguments (interleaved inputs/outputs)
+    let pending: list;   // options waiting to be attached to the next file
+    let globals: list;   // global options, emitted at the front
+
+    fn new() {
+        self.argv = list();
+        self.pending = list();
+        self.globals = list();
+    }
+
+    // ------------------------------------------------------------------
+    // plumbing
+    // ------------------------------------------------------------------
+
+    fn flush_pending(self) {
+        let i = 0;
+        while i < len(self.pending) {
+            self.argv.push(string(self.pending[i]));
+            i += 1;
+        }
+        self.pending.clear();
+    }
+
+    fn add(self, token: string) {
+        self.pending.push(token);
+    }
+
+    fn add_all(self, xs: list) {
+        let i = 0;
+        while i < len(xs) {
+            self.pending.push(string(xs[i]));
+            i += 1;
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // inputs & outputs
+    // ------------------------------------------------------------------
+
+    /// Add an input file/URL. Options queued before this call become this
+    /// input's options.
+    public fn input(self, path: string) {
+        self.flush_pending();
+        self.argv.push("-i");
+        self.argv.push(string(path));
+        return self;
+    }
+
+    /// Add an input with a fast seek (-ss placed before -i).
+    public fn input_at(self, path: string, seek: string) {
+        self.add("-ss");
+        self.add(string(seek));
+        self.input(path);
+        return self;
+    }
+
+    /// Add an input from raw stdin data (reads the pipe:0 stream).
+    public fn input_stdin(self) {
+        self.flush_pending();
+        self.argv.push("-i");
+        self.argv.push("pipe:0");
+        return self;
+    }
+
+    /// Set the input frame rate (-framerate, image/webcam inputs).
+    public fn input_fps(self, rate: float) {
+        self.add("-framerate");
+        self.add(core.fstr(rate));
+        return self;
+    }
+
+    /// Loop the next input N times (-loop; 0 = infinite for images).
+    public fn input_loop(self, n: int) {
+        self.add("-loop");
+        self.add(string(n));
+        return self;
+    }
+
+    /// Loop the next input's stream N times (-stream_loop; -1 = infinite).
+    public fn input_stream_loop(self, n: int) {
+        self.add("-stream_loop");
+        self.add(string(n));
+        return self;
+    }
+
+    /// Force the input demuxer/format (-f).
+    public fn input_format(self, fmt: string) {
+        self.add("-f");
+        self.add(string(fmt));
+        return self;
+    }
+
+    /// Hardware-accelerated decoding for the next input (-hwaccel).
+    public fn input_hwaccel(self, mode: string) {
+        self.add("-hwaccel");
+        self.add(string(mode));
+        return self;
+    }
+
+    /// Read the next input at its native rate (live streaming, -re).
+    public fn input_re(self) {
+        self.add("-re");
+        return self;
+    }
+
+    /// Timestamp offset for the next input, in seconds (-itsoffset).
+    public fn input_ts_offset(self, sec: float) {
+        self.add("-itsoffset");
+        self.add(core.fstr(sec));
+        return self;
+    }
+
+    /// Input thread queue size (live capture, -thread_queue_size).
+    public fn input_queue_size(self, n: int) {
+        self.add("-thread_queue_size");
+        self.add(string(n));
+        return self;
+    }
+
+    /// Add an output file/URL. Options queued before this call become this
+    /// output's options. May be called multiple times for multiple outputs.
+    public fn output(self, path: string) {
+        self.flush_pending();
+        self.argv.push(string(path));
+        return self;
+    }
+
+    /// Output to stdout (pipe:1) — combine with a muxer via `format()`.
+    public fn output_stdout(self) {
+        self.flush_pending();
+        self.argv.push("pipe:1");
+        return self;
+    }
+
+    // ------------------------------------------------------------------
+    // generic option plumbing (the escape hatch)
+    // ------------------------------------------------------------------
+
+    /// Append a raw option token to the pending pool (e.g. `-crf`).
+    public fn raw(self, token: string) {
+        self.add(string(token));
+        return self;
+    }
+
+    /// Append raw option tokens (e.g. from a preset list).
+    public fn raw_argv(self, xs: list) {
+        self.add_all(xs);
+        return self;
+    }
+
+    /// Append `-name value` to the pending pool.
+    public fn set_opt(self, name: string, value: string) {
+        self.add("-" + string(name));
+        self.add(string(value));
+        return self;
+    }
+
+    /// Append a bare flag to the pending pool (e.g. `-an`).
+    public fn flag(self, name: string) {
+        self.add("-" + string(name));
+        return self;
+    }
+
+    /// Append a raw token to the global pool (emitted before everything).
+    public fn global_raw(self, token: string) {
+        self.globals.push(string(token));
+        return self;
+    }
+
+    // ------------------------------------------------------------------
+    // global options
+    // ------------------------------------------------------------------
+
+    /// Overwrite output files without asking (-y).
+    public fn overwrite(self) {
+        self.globals.push("-y");
+        return self;
+    }
+
+    /// Never overwrite (-n).
+    public fn no_overwrite(self) {
+        self.globals.push("-n");
+        return self;
+    }
+
+    /// Set logging verbosity (-loglevel).
+    public fn loglevel(self, level: string) {
+        self.globals.push("-loglevel");
+        self.globals.push(string(level));
+        return self;
+    }
+
+    /// Suppress all logging except errors.
+    public fn quiet(self) {
+        self.loglevel("error");
+        return self;
+    }
+
+    /// Hide the startup banner.
+    public fn hide_banner(self) {
+        self.globals.push("-hide_banner");
+        return self;
+    }
+
+    /// Complex filter graph (-filter_complex).
+    public fn filter_complex(self, graph: string) {
+        self.globals.push("-filter_complex");
+        self.globals.push(string(graph));
+        return self;
+    }
+
+    /// Read the complex filter graph from a script file.
+    public fn filter_complex_script(self, path: string) {
+        self.globals.push("-filter_complex_script");
+        self.globals.push(string(path));
+        return self;
+    }
+
+    /// Global thread count (-threads).
+    public fn threads(self, n: int) {
+        self.globals.push("-threads");
+        self.globals.push(string(n));
+        return self;
+    }
+
+    /// Machine-readable progress stream (-progress <target>).
+    public fn progress_out(self, target: string) {
+        self.globals.push("-progress");
+        self.globals.push(string(target));
+        return self;
+    }
+
+    // ------------------------------------------------------------------
+    // video options
+    // ------------------------------------------------------------------
+
+    /// Output video codec (-c:v). Use presets.gpu_args() for hardware names.
+    public fn video_codec(self, codec: string) {
+        self.add("-c:v");
+        self.add(string(codec));
+        return self;
+    }
+
+    /// Copy all streams without re-encoding (-c copy).
+    public fn copy(self) {
+        self.add("-c");
+        self.add("copy");
+        return self;
+    }
+
+    /// Copy video only (-c:v copy).
+    public fn video_copy(self) {
+        self.add("-c:v");
+        self.add("copy");
+        return self;
+    }
+
+    /// Copy audio only (-c:a copy).
+    public fn audio_copy(self) {
+        self.add("-c:a");
+        self.add("copy");
+        return self;
+    }
+
+    /// Constant-rate factor (-crf).
+    public fn crf(self, v: int) {
+        self.add("-crf");
+        self.add(string(v));
+        return self;
+    }
+
+    /// Video bitrate (-b:v), e.g. "2M".
+    public fn bitrate(self, rate: string) {
+        self.add("-b:v");
+        self.add(string(rate));
+        return self;
+    }
+
+    /// Encoder speed/quality preset (-preset).
+    public fn preset(self, p: string) {
+        self.add("-preset");
+        self.add(string(p));
+        return self;
+    }
+
+    /// Pixel format (-pix_fmt), e.g. "yuv420p".
+    public fn pix_fmt(self, f: string) {
+        self.add("-pix_fmt");
+        self.add(string(f));
+        return self;
+    }
+
+    /// Output frame rate (-r).
+    public fn fps(self, rate: float) {
+        self.add("-r");
+        self.add(core.fstr(rate));
+        return self;
+    }
+
+    /// Output frame size (-s WxH).
+    public fn size(self, w: int, h: int) {
+        self.add("-s");
+        self.add(string(w) + "x" + string(h));
+        return self;
+    }
+
+    /// Display aspect ratio (-aspect), e.g. "16:9".
+    public fn aspect(self, ratio: string) {
+        self.add("-aspect");
+        self.add(string(ratio));
+        return self;
+    }
+
+    /// Group of pictures size (-g).
+    public fn gop(self, n: int) {
+        self.add("-g");
+        self.add(string(n));
+        return self;
+    }
+
+    /// Codec profile (-profile:v), e.g. "high".
+    public fn profile(self, p: string) {
+        self.add("-profile:v");
+        self.add(string(p));
+        return self;
+    }
+
+    /// Codec level (-level), e.g. "4.1".
+    public fn level(self, v: string) {
+        self.add("-level:v");
+        self.add(string(v));
+        return self;
+    }
+
+    /// Encoder tune (-tune), e.g. "film", "animation".
+    public fn tune(self, t: string) {
+        self.add("-tune");
+        self.add(string(t));
+        return self;
+    }
+
+    /// Max B-frames (-bf).
+    public fn bframes(self, n: int) {
+        self.add("-bf");
+        self.add(string(n));
+        return self;
+    }
+
+    /// Video filter graph (-vf).
+    public fn vf(self, graph: string) {
+        self.add("-vf");
+        self.add(string(graph));
+        return self;
+    }
+
+    /// Number of video frames to output (-frames:v).
+    public fn vframes(self, n: int) {
+        self.add("-frames:v");
+        self.add(string(n));
+        return self;
+    }
+
+    /// Disable video (-vn).
+    public fn no_video(self) {
+        self.add("-vn");
+        return self;
+    }
+
+    // ------------------------------------------------------------------
+    // audio options
+    // ------------------------------------------------------------------
+
+    /// Output audio codec (-c:a), e.g. "aac", "libmp3lame".
+    public fn audio_codec(self, codec: string) {
+        self.add("-c:a");
+        self.add(string(codec));
+        return self;
+    }
+
+    /// Audio bitrate (-b:a), e.g. "128k".
+    public fn audio_bitrate(self, rate: string) {
+        self.add("-b:a");
+        self.add(string(rate));
+        return self;
+    }
+
+    /// Audio sample rate (-ar).
+    public fn sample_rate(self, hz: int) {
+        self.add("-ar");
+        self.add(string(hz));
+        return self;
+    }
+
+    /// Audio channel count (-ac).
+    public fn channels(self, n: int) {
+        self.add("-ac");
+        self.add(string(n));
+        return self;
+    }
+
+    /// Audio filter graph (-af).
+    public fn af(self, graph: string) {
+        self.add("-af");
+        self.add(string(graph));
+        return self;
+    }
+
+    /// Number of audio frames to output (-frames:a).
+    public fn aframes(self, n: int) {
+        self.add("-frames:a");
+        self.add(string(n));
+        return self;
+    }
+
+    /// Disable audio (-an).
+    public fn no_audio(self) {
+        self.add("-an");
+        return self;
+    }
+
+    /// Disable subtitles (-sn).
+    public fn no_subtitles(self) {
+        self.add("-sn");
+        return self;
+    }
+
+    /// Disable data streams (-dn).
+    public fn no_data(self) {
+        self.add("-dn");
+        return self;
+    }
+
+    // ------------------------------------------------------------------
+    // seeking, duration, streams & metadata
+    // ------------------------------------------------------------------
+
+    /// Start time for the next file (-ss), e.g. "00:01:30" or "90".
+    public fn ss(self, t: string) {
+        self.add("-ss");
+        self.add(string(t));
+        return self;
+    }
+
+    /// Stop time for the next file (-to).
+    public fn to(self, t: string) {
+        self.add("-to");
+        self.add(string(t));
+        return self;
+    }
+
+    /// Recording/output duration for the next file (-t).
+    public fn duration(self, d: string) {
+        self.add("-t");
+        self.add(string(d));
+        return self;
+    }
+
+    /// Select streams for the next output (-map), e.g. "0:v:0", "1:a".
+    public fn map(self, spec: string) {
+        self.add("-map");
+        self.add(string(spec));
+        return self;
+    }
+
+    /// Map all streams including unused types (-map all).
+    public fn map_all(self) {
+        self.add("-map");
+        self.add("all");
+        return self;
+    }
+
+    /// Map metadata from a spec (-map_metadata), e.g. "0", "-1" to strip.
+    public fn map_metadata(self, spec: string) {
+        self.add("-map_metadata");
+        self.add(string(spec));
+        return self;
+    }
+
+    /// Map chapters from a spec (-map_chapters).
+    public fn map_chapters(self, spec: string) {
+        self.add("-map_chapters");
+        self.add(string(spec));
+        return self;
+    }
+
+    /// Set an output metadata tag (-metadata key=value).
+    public fn metadata(self, key: string, value: string) {
+        self.add("-metadata");
+        self.add(string(key) + "=" + string(value));
+        return self;
+    }
+
+    /// Stop encoding the shortest stream (-shortest).
+    public fn shortest(self) {
+        self.add("-shortest");
+        return self;
+    }
+
+    /// Container muxer/format for the next output (-f), e.g. "mp4", "flv".
+    public fn format(self, muxer: string) {
+        self.add("-f");
+        self.add(string(muxer));
+        return self;
+    }
+
+    /// Container/muxer flags (-movflags etc. pass the whole flag).
+    public fn movflags(self, flags: string) {
+        self.add("-movflags");
+        self.add(string(flags));
+        return self;
+    }
+
+    /// Timestamp handling (-avoid_negative_ts mode).
+    public fn avoid_negative_ts(self, mode: string) {
+        self.add("-avoid_negative_ts");
+        self.add(string(mode));
+        return self;
+    }
+
+    /// Video sync mode (-vsync / -fps_mode in newer ffmpeg).
+    public fn video_sync(self, mode: string) {
+        self.add("-vsync");
+        self.add(string(mode));
+        return self;
+    }
+
+    // ------------------------------------------------------------------
+    // build / inspect / execute
+    // ------------------------------------------------------------------
+
+    /// Assemble the final argv (global options + file arguments).
+    /// Any options still pending after the last file are flushed at the end.
+    public fn build(self) -> list {
+        let out = list();
+        let i = 0;
+        while i < len(self.globals) {
+            out.push(string(self.globals[i]));
+            i += 1;
+        }
+        self.flush_pending();
+        i = 0;
+        while i < len(self.argv) {
+            out.push(string(self.argv[i]));
+            i += 1;
+        }
+        return out;
+    }
+
+    /// Shell-quoted display string of the full command.
+    public fn display(self) -> string {
+        return core.display_command("ffmpeg", self.build());
+    }
+
+    /// Execute with core.run's managed defaults (see core.run for opts).
+    public fn run_opts(self, opts: map) {
+        let argv = self.build();
+        return core.run(argv, opts);
+    }
+
+    /// Execute with default managed options (overwrite, progress on).
+    public fn run(self) {
+        return self.run_opts(map(
+            "overwrite", true,
+            "progress", true
+        ));
+    }
+
+    /// Execute as a detached process (fire and forget; returns exit code map).
+    public fn run_detached(self, hidden: bool) {
+        return self.run_opts(map(
+            "overwrite", true,
+            "progress", false,
+            "spawn", true,
+            "hidden", hidden
+        ));
+    }
+}
+
+/// Create an empty FfmpegCmd.
+public fn cmd() {
+    return new FfmpegCmd();
+}
+
+/// Wrap an existing argv list (e.g. hand-assembled ffmpeg arguments) so it
+/// can be run through the managed engine.
+public fn from_argv(xs: list) {
+    let c = new FfmpegCmd();
+    let i = 0;
+    while i < len(xs) {
+        c.global_raw(string(xs[i]));
+        i += 1;
+    }
+    return c;
+}

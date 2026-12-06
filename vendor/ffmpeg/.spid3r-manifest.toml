@@ -1,0 +1,12 @@
+[package]
+name = "ffmpeg"
+version = "0.1.0"
+entry = "src/lib.matrix"
+description = "Full-stack FFmpeg toolkit for Spid3r: universal conversion, trimming, GIFs, thumbnails, screen/camera recording, RTMP/HLS/DASH streaming, subtitles, metadata, loudness normalization, stabilization, parallel batch processing, and a complete fluent ffmpeg/ffprobe command builder"
+license = "MIT"
+spid3r = ">=1.0.0"
+categories = ["media", "cli", "video", "audio"]
+targets = ["windows", "linux", "macos"]
+
+[bin]
+sffmpeg = "src/cli.matrix"

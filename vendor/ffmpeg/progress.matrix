@@ -1,0 +1,143 @@
+// progress.matrix — Live progress tracking for managed ffmpeg runs.
+//
+// The managed engine (core.run) already parses `-progress pipe:1` blocks;
+// this module enriches those raw maps with numeric time, percent, speed,
+// ETA and a finished flag, given the media duration (from probe).
+
+import "core" as core;
+import "probe" as probe;
+
+fn prog_num(m: map, key: string) -> float {
+    if not m.has(key) {
+        return 0.0;
+    }
+    return core.to_f(m[key]);
+}
+
+/// Convert a raw capture map (from core.run / builder.run) into an enriched
+/// progress map. total_duration <= 0 means "unknown" (percent/ETA stay -1).
+///
+/// Note: ffmpeg's progress block reports out_time_us (microseconds). Older
+/// builds report the same value under out_time_ms — both divide by 1e6.
+public fn enrich(cap: map, total_duration: float) -> map {
+    let out = map(
+        "ok", bool(cap["ok"]),
+        "code", int(cap["code"]),
+        "stdout", string(cap["stdout"]),
+        "stderr", string(cap["stderr"]),
+        "duration_ms", int(cap["duration_ms"]),
+        "command", string(cap["command"])
+    );
+    if cap.has("args") {
+        out.set("args", cap["args"]);
+    }
+
+    let prog = map();
+    if cap.has("progress") {
+        let p = cap["progress"];
+        if p.has("out_time_us") or p.has("out_time_ms") or p.has("out_time") {
+            prog = p;
+        }
+    }
+
+    let done_sec = 0.0;
+    if prog.has("out_time_us") {
+        done_sec = prog_num(prog, "out_time_us") / 1000000.0;
+    } elif prog.has("out_time_ms") {
+        done_sec = prog_num(prog, "out_time_ms") / 1000000.0;
+    } elif prog.has("out_time") {
+        let pt = core.parse_time(string(prog["out_time"]));
+        if pt.is_ok() {
+            done_sec = float(pt.unwrap());
+        }
+    }
+
+    let pct = -1;
+    if total_duration > 0.0 {
+        pct = core.percent(done_sec, total_duration);
+    }
+
+    let speed_f = 0.0;
+    if prog.has("speed") {
+        speed_f = core.parse_rate(string(prog["speed"]));
+    }
+
+    let eta_sec = -1.0;
+    if total_duration > 0.0 and speed_f > 0.0 {
+        eta_sec = (total_duration - done_sec) / speed_f;
+    }
+
+    let finished = false;
+    if prog.has("progress") {
+        finished = string(prog["progress"]) == "end";
+    }
+
+    out.set("progress", map(
+        "time_sec", done_sec,
+        "time", core.tstr(done_sec),
+        "percent", pct,
+        "fps", prog_num(prog, "fps"),
+        "speed", speed_f,
+        "eta_sec", eta_sec,
+        "eta", core.tstr(eta_sec),
+        "frame", prog_num(prog, "frame"),
+        "dropped_frames", prog_num(prog, "drop"),
+        "total_size_bytes", prog_num(prog, "total_size"),
+        "bitrate_kbps", prog_num(prog, "bitrate"),
+        "finished", finished
+    ));
+    return out;
+}
+
+/// Run a managed ffmpeg command and return an enriched progress result.
+/// Pass total_duration <= 0 when the duration is unknown (e.g. live input).
+public fn run_tracked(argv: list, total_duration: float) {
+    let res = core.run(argv, map("overwrite", true, "progress", true));
+    if res.is_err() {
+        return res;
+    }
+    return ok(enrich(res.unwrap(), total_duration));
+}
+
+/// Run a built FfmpegCmd and return an enriched progress result. The
+/// builder's argv is assembled and executed through the managed engine.
+public fn run_builder_tracked(c, total_duration: float) {
+    let argv = c.build();
+    return run_tracked(argv, total_duration);
+}
+
+/// Probe duration for progress tracking (0.0 when unavailable).
+public fn duration_for_tracking(path: string) -> float {
+    let d = probe.duration(path);
+    if d.is_err() {
+        return 0.0;
+    }
+    let v = float(d.unwrap());
+    if v < 0.0 {
+        return 0.0;
+    }
+    return v;
+}
+
+/// Render a progress map as a single human-readable line, e.g.
+/// "45% | 00:01:23 / 00:03:00 | 120 fps | 2.4x | eta 00:00:40".
+public fn line(p: map) -> string {
+    let pct = int(p["percent"]);
+    let out = "";
+    if pct >= 0 {
+        out = out + string(pct) + "%";
+    } else {
+        out = out + "--";
+    }
+    out = out + " | " + string(p["time"]);
+    if float(p["speed"]) > 0.0 {
+        out = out + " | " + core.fstr(float(p["speed"]), 2) + "x";
+    }
+    if float(p["fps"]) > 0.0 {
+        out = out + " | " + core.fstr(float(p["fps"]), 1) + " fps";
+    }
+    if float(p["eta_sec"]) >= 0.0 {
+        out = out + " | eta " + string(p["eta"]);
+    }
+    return out;
+}
