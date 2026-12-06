@@ -91,7 +91,6 @@ even with `quiet`, so the caller decides what to print).
 | DASH `.mpd` | ffmpeg (`dashdec`), native fallback | native path expands `SegmentTemplate`/`SegmentList`, downloads init + segments, concatenates |
 | AES-128 encrypted HLS | ❌ not yet | rejected with an actionable error (v0.2.0) |
 | Any webpage / site player | ❌ not yet | no HTML scraping yet — pass the manifest or file URL |
-| **YouTube** (watch / `youtu.be` / shorts / embed / live) | ✅ works (partial) | real extractor: 30 formats, 4K → 144p, audio-only; downloads verified end-to-end. Some videos return 403 — see below |
 
 ### YouTube status
 
